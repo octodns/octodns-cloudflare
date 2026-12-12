@@ -321,11 +321,13 @@ zones:
       enabled: true
 ```
 
-- **Enabling** starts signing straight away and logs the DS record to add at the registrar. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
-- **Disabling** has two steps at Cloudflare. The provider sets DNSSEC to disabled, which keeps signing and publishes delete CDS and CDNSKEY records, then deletes DNSSEC, which stops signing. Cloudflare refuses the delete while it still sees its DS at the parent. In that case the provider logs a warning, the zone stays signed, and a later sync finishes the disable.
-- A zone that's disabled at Cloudflare but not deleted is still signed and publishes delete CDS and CDNSKEY records. `enabled: false` plans a change to finish disabling it, and `enabled: true` plans a change to re-enable it.
+- **Enabling** starts signing straight away and logs the DS record to add at the parent once Cloudflare is serving the zone's delegation. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
+- **Disabling** takes two syncs, because only the second one stops serving signatures:
+  1. The first sync sets Cloudflare's DNSSEC status to disabled. Cloudflare keeps signing and publishes delete CDS and CDNSKEY records, which asks the parent to withdraw the DS. Registrars that follow CDS, such as Cloudflare Registrar, remove it on their own. Otherwise, remove the DS at the registrar.
+  2. A later sync deletes DNSSEC at Cloudflare, which stops signing. octoDNS checks for a DS at the parent before it allows this step. Wait until the old DS's TTL has expired before running it. Cloudflare also refuses the delete while it still sees its DS. In that case the provider logs a warning, the zone stays signed, and a later sync retries.
+- A zone that's disabled at Cloudflare but not deleted is still signed. `enabled: true` sets it back to active, and `enabled: false` continues with the second step.
 
-`dnssec_keys(zone)` returns the zone's public key data: the key signing key with its DS, and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/).
+`dnssec_keys(zone)` returns the zone's observed DNSSEC state and public key data: the key signing key with its DS, and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/).
 
 #### Required API Token Permissions
 
