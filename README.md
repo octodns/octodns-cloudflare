@@ -306,10 +306,32 @@ CloudflareProvider does not supports root NS record management. They can partial
 
 CloudflareProvider does not support dynamic records.
 
+#### DNSSEC
+
+CloudflareProvider can turn [DNSSEC](https://developers.cloudflare.com/dns/dnssec/) signing on and off with the zone-level `dnssec` setting in octoDNS versions that support it. Cloudflare signs with ECDSA P-256 SHA-256 (algorithm 13). Multi-signer DNSSEC isn't supported yet, and `CloudflareInternalProvider` doesn't support DNSSEC.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - cloudflare
+    dnssec:
+      enabled: true
+```
+
+- **Enabling** starts signing straight away and logs the DS record to add at the registrar. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
+- **Disabling** has two steps at Cloudflare. The provider sets DNSSEC to disabled, which keeps signing and publishes delete CDS and CDNSKEY records, then deletes DNSSEC, which stops signing. Cloudflare refuses the delete while it still sees its DS at the parent. In that case the provider logs a warning, the zone stays signed, and a later sync finishes the disable.
+- A zone that's disabled at Cloudflare but not deleted is still signed and publishes delete CDS and CDNSKEY records. `enabled: false` plans a change to finish disabling it, and `enabled: true` plans a change to re-enable it.
+
+`dnssec_keys(zone)` returns the zone's public key data: the key signing key with its DS, and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/).
+
 #### Required API Token Permissions
 
 Required Permissions for API Token are Zone:Read, DNS:Read, and DNS:Edit.  
 Page Rules:Edit is also required for managing Page Rules (URLFWD) records, otherwise an authentication error will be raised.
+Managing DNSSEC uses the same DNS:Read and DNS:Edit permissions.
 
 **Important Note:** When using a CloudFlare token you should **NOT** provide an email address or you will receive an error.
 

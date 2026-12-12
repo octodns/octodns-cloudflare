@@ -11,6 +11,10 @@ from math import ceil
 from time import sleep
 from urllib.parse import urlsplit
 
+from dns.dnssec import key_id
+from dns.rdata import from_text as rdata_from_text
+from dns.rdataclass import IN
+from dns.rdatatype import DNSKEY
 from requests import Session
 
 from octodns import __VERSION__ as octodns_version
@@ -93,6 +97,11 @@ _PROXIABLE_RECORD_TYPES = {'A', 'AAAA', 'ALIAS', 'CNAME'}
 class CloudflareProvider(BaseProvider):
     SUPPORTS_GEO = False
     SUPPORTS_DYNAMIC = False
+    # Zone signing through the /zones/{id}/dnssec endpoint. Cloudflare signs
+    # with ECDSA P-256 SHA-256 (algorithm 13) only.
+    # https://developers.cloudflare.com/dns/dnssec/
+    SUPPORTS_DNSSEC = True
+    DNSSEC_ALGORITHMS = frozenset((13,))
     SUPPORTS = set(
         (
             'ALIAS',
@@ -1993,22 +2002,23 @@ class CloudflareProvider(BaseProvider):
         ]
 
     def _plan_meta(self, existing, desired, changes):
+        meta = {}
         desired_plan = self.plan_type
-        if desired_plan is None:
-            # No plan type configured leave things unmanaged
-            return
-        zone_name = desired.name
-        current_plan = self.zones.get(zone_name, {}).get(
-            'cloudflare_plan', None
-        )
-        if current_plan == desired_plan:
-            return
-        return {
-            'cloudflare_plan': {
-                'current': current_plan,
-                'desired': desired_plan,
-            }
-        }
+        # No plan type configured leaves things unmanaged
+        if desired_plan is not None:
+            current_plan = self.zones.get(desired.name, {}).get(
+                'cloudflare_plan', None
+            )
+            if current_plan != desired_plan:
+                meta['cloudflare_plan'] = {
+                    'current': current_plan,
+                    'desired': desired_plan,
+                }
+        # Versions of octoDNS without DNSSEC support don't have this hook
+        plan_dnssec_meta = getattr(self, '_plan_dnssec_meta', None)
+        if plan_dnssec_meta is not None:
+            meta.update(plan_dnssec_meta(desired) or {})
+        return meta or None
 
     def _ensure_zone(self, plan):
         zone_name = plan.desired.name
@@ -2043,6 +2053,187 @@ class CloudflareProvider(BaseProvider):
         desired_plan = meta.get('cloudflare_plan', {}).get('desired', None)
         if desired_plan:
             self._update_plan(plan.desired.name, desired_plan)
+
+    # Cloudflare's DNSSEC statuses, as returned by GET /zones/{id}/dnssec.
+    # Cloudflare signs the zone in every one of them except a `disabled`
+    # status with a null `modified_on`, which is DNSSEC never enabled or
+    # deleted. `pending` and `active` differ only in whether Cloudflare has
+    # seen its DS at the parent, likewise `pending-disabled` and `disabled`.
+    # https://developers.cloudflare.com/dns/dnssec/dnssec-states/
+    _DNSSEC_ENABLED_STATUSES = ('active', 'pending')
+    _DNSSEC_DISABLING_STATUSES = ('pending-disabled', 'disabled')
+    # ZSK lifecycle tags from GET /zones/{id}/dnssec/zsk that are in, or
+    # about to be in, the zone's DNSKEY RRset, mapped to the export's state.
+    _DNSSEC_ZSK_STATES = {
+        'active': 'active',
+        'publish': 'published',
+        'retired': 'retired',
+    }
+
+    def _dnssec_details(self, zone_name):
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request('GET', f'/zones/{zone_id}/dnssec')
+        return resp['result']
+
+    def _dnssec_signed(self, zone_name, details):
+        status = details['status']
+        if status in self._DNSSEC_ENABLED_STATUSES:
+            return True
+        if status in self._DNSSEC_DISABLING_STATUSES:
+            # Disabled but not deleted, Cloudflare still signs the zone and
+            # publishes delete CDS/CDNSKEY until DNSSEC is deleted.
+            return details.get('modified_on') is not None
+        raise ProviderException(
+            f'{self.id}: unexpected DNSSEC status {status!r} for {zone_name}'
+        )
+
+    def _dnssec_enabled(self, zone):
+        if zone.name not in self.zones:
+            # The zone will be created unsigned
+            return False
+        details = self._dnssec_details(zone.name)
+        self.log.debug(
+            '_dnssec_enabled: zone=%s, status=%s, modified_on=%s',
+            zone.name,
+            details['status'],
+            details.get('modified_on'),
+        )
+        signed = self._dnssec_signed(zone.name, details)
+        if zone.dnssec.get('enabled'):
+            # Disabled but not deleted still signs, but its delete CDS and
+            # CDNSKEY records tell the parent to remove the DS, so it isn't
+            # enabled for a zone that wants signing.
+            return details['status'] in self._DNSSEC_ENABLED_STATUSES
+        return signed
+
+    def _dnssec_enable(self, zone_name):
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request(
+            'PATCH', f'/zones/{zone_id}/dnssec', data={'status': 'active'}
+        )
+        details = resp['result']
+        self.log.info(
+            '_apply: enabled DNSSEC for %s, status=%s, add this DS record at '
+            'the parent: %s',
+            zone_name,
+            details['status'],
+            details.get('ds'),
+        )
+
+    def _dnssec_disable(self, zone_name):
+        # Cloudflare's own disable is two steps. Setting the status to
+        # disabled keeps signing and publishes delete CDS/CDNSKEY records,
+        # then deleting DNSSEC stops signing. Cloudflare refuses the delete
+        # until the status is `disabled`, which it reports once it no longer
+        # sees its DS at the parent. Core has already checked the parent for a
+        # DS before this plan could be applied.
+        zone_id = self.zones[zone_name]['id']
+        path = f'/zones/{zone_id}/dnssec'
+        details = self._dnssec_details(zone_name)
+        if details['status'] in self._DNSSEC_ENABLED_STATUSES:
+            resp = self._try_request('PATCH', path, data={'status': 'disabled'})
+            details = resp['result']
+        if details['status'] != 'disabled':
+            self.log.warning(
+                '_apply: DNSSEC for %s is %s, Cloudflare keeps signing until '
+                'it no longer sees its DS at the parent, a later sync will '
+                'finish disabling it',
+                zone_name,
+                details['status'],
+            )
+            return
+        self._try_request('DELETE', path)
+        self.log.info('_apply: disabled DNSSEC for %s', zone_name)
+
+    def _apply_dnssec(self, plan):
+        meta = getattr(plan, 'meta', None) or {}
+        dnssec = meta.get('dnssec')
+        if not dnssec:
+            return
+        zone_name = plan.desired.name
+        if dnssec['enabled']['desired']:
+            self._dnssec_enable(zone_name)
+        else:
+            self._dnssec_disable(zone_name)
+
+    @staticmethod
+    def _dnssec_key_tag(flags, protocol, algorithm, public_key):
+        rdata = rdata_from_text(
+            IN, DNSKEY, f'{flags} {protocol} {algorithm} {public_key}'
+        )
+        return key_id(rdata)
+
+    def dnssec_keys(self, zone):
+        '''
+        Read-only export of the zone's public DNSSEC key data.
+
+        Returns a dict with ``pending``, true when Cloudflare signs the zone
+        but hasn't yet seen its DS at the parent or the parent still has it
+        after a disable, and ``keys``, one entry per DNSKEY Cloudflare
+        publishes for the zone. Each key has ``flags``, ``protocol``,
+        ``algorithm``, ``public_key``, ``key_tag``, and ``state``. The key
+        signing key also has ``ds``, a list of ``DsValue``-shaped dicts.
+
+        A zone that doesn't exist or isn't signed has no keys. Imported keys
+        from other providers and private key material are never included.
+        '''
+        zone_name = zone.name
+        if zone_name not in self.zones:
+            return {'pending': False, 'keys': []}
+        details = self._dnssec_details(zone_name)
+        if not self._dnssec_signed(zone_name, details):
+            return {'pending': False, 'keys': []}
+        status = details['status']
+        pending = status in ('pending', 'pending-disabled')
+
+        algorithm = int(details['algorithm'])
+        keys = [
+            {
+                'flags': details['flags'],
+                'protocol': 3,
+                'algorithm': algorithm,
+                'public_key': details['public_key'],
+                'key_tag': details['key_tag'],
+                'state': 'active',
+                'ds': [
+                    {
+                        'key_tag': details['key_tag'],
+                        'algorithm': algorithm,
+                        'digest_type': int(details['digest_type']),
+                        'digest': details['digest'],
+                    }
+                ],
+            }
+        ]
+
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request('GET', f'/zones/{zone_id}/dnssec/zsk')
+        for zsk in resp['result']:
+            state = self._DNSSEC_ZSK_STATES.get(zsk.get('Tag'))
+            if state is None:
+                # external (imported from another provider), revoked, removed
+                continue
+            dnskey = zsk['DNSKEY']
+            flags = dnskey['Flags']
+            protocol = dnskey['Protocol']
+            algorithm = dnskey['Algorithm']
+            public_key = dnskey['PublicKey']
+            # Only the public half, SigningKey carries (encrypted) private
+            # key material and must never leave here.
+            keys.append(
+                {
+                    'flags': flags,
+                    'protocol': protocol,
+                    'algorithm': algorithm,
+                    'public_key': public_key,
+                    'key_tag': self._dnssec_key_tag(
+                        flags, protocol, algorithm, public_key
+                    ),
+                    'state': state,
+                }
+            )
+
+        return {'pending': pending, 'keys': keys}
 
     def _apply(self, plan):
         desired = plan.desired
@@ -2081,6 +2272,10 @@ class CloudflareProvider(BaseProvider):
         # Region is a per-hostname property on a separate API; reconcile it for
         # the whole zone once, after the per-record changes are applied.
         self._reconcile_regions(plan)
+
+        # Signing state is zone-level and arrives through plan meta, it can be
+        # the plan's only change.
+        self._apply_dnssec(plan)
 
         # clear the cache
         self._zone_records.pop(zone_name, None)
@@ -2159,6 +2354,11 @@ class CloudflareInternalProvider(CloudflareProvider):
     # the parent test suite does via `provider.SUPPORTS.add(...)`) can't
     # leak URLFWD into this subclass.
     SUPPORTS = set(CloudflareProvider.SUPPORTS)
+
+    # Internal zones are only served by Cloudflare's internal resolvers, they
+    # have no delegation from a parent to sign for.
+    SUPPORTS_DNSSEC = False
+    DNSSEC_ALGORITHMS = frozenset()
 
     _FORBIDDEN_PARAMS = ('cdn', 'pagerules', 'plan_type', 'regional_services')
 
