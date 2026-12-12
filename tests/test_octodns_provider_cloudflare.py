@@ -6944,12 +6944,10 @@ class TestCloudflareProviderDnssec(TestCase):
         self.assertFalse(
             getattr(CloudflareProvider, 'SUPPORTS_DNSSEC_MULTI_SIGNER', False)
         )
-        self.assertEqual({13}, CloudflareProvider.DNSSEC_ALGORITHMS)
         self.assertFalse(CloudflareInternalProvider.SUPPORTS_DNSSEC)
         self.assertFalse(
             CloudflareInternalProvider.SUPPORTS_DNSSEC_DS_WITHDRAWAL
         )
-        self.assertEqual(set(), CloudflareInternalProvider.DNSSEC_ALGORITHMS)
 
     def test_dnssec_state(self):
         # a zone that doesn't exist yet isn't signed, and makes no call
@@ -7351,6 +7349,7 @@ class TestCloudflareProviderDnssec(TestCase):
             )
             provider._request.assert_called_once_with('GET', '/zones/42/dnssec')
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
     def test_plan_operations(self):
         # core's default operations, driven by Cloudflare's states

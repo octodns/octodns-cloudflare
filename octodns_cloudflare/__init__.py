@@ -104,7 +104,6 @@ class CloudflareProvider(BaseProvider):
     # Setting the DNSSEC status to disabled publishes delete CDS/CDNSKEY
     # records and keeps signing, deleting DNSSEC is what stops signing.
     SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
-    DNSSEC_ALGORITHMS = frozenset((13,))
     SUPPORTS = set(
         (
             'ALIAS',
@@ -2418,7 +2417,6 @@ class CloudflareInternalProvider(CloudflareProvider):
     # have no delegation from a parent to sign for.
     SUPPORTS_DNSSEC = False
     SUPPORTS_DNSSEC_DS_WITHDRAWAL = False
-    DNSSEC_ALGORITHMS = frozenset()
 
     _FORBIDDEN_PARAMS = ('cdn', 'pagerules', 'plan_type', 'regional_services')
 
