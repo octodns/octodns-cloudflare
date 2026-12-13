@@ -11,10 +11,6 @@ from math import ceil
 from time import sleep
 from urllib.parse import urlsplit
 
-from dns.dnssec import key_id
-from dns.rdata import from_text as rdata_from_text
-from dns.rdataclass import IN
-from dns.rdatatype import DNSKEY
 from requests import Session
 
 from octodns import __VERSION__ as octodns_version
@@ -2137,30 +2133,18 @@ class CloudflareProvider(BaseProvider):
         # Only used for reporting, which mustn't fail the apply
         return (resp or {}).get('result') or {}
 
-    def _dnssec_enable(self, zone_name):
-        details = self._dnssec_patch(zone_name, 'active')
+    def _dnssec_enable(self, zone):
+        details = self._dnssec_patch(zone.name, 'active')
         self.log.info(
             '_apply: enabled DNSSEC for %s, status=%s',
-            zone_name,
+            zone.name,
             details.get('status'),
         )
-        # Best effort, the DS can also be retrieved with dnssec_keys
-        ds = details.get('ds')
-        if ds:
-            self.log.info(
-                '_apply: once Cloudflare is serving the delegation for %s, '
-                'add this DS record at the parent: %s',
-                zone_name,
-                ds,
-            )
-        else:
-            self.log.warning(
-                '_apply: Cloudflare returned no DS record for %s, retrieve it '
-                'later with dnssec_keys',
-                zone_name,
-            )
+        # Core's best effort DS logging, from _dnssec_keys
+        self._dnssec_log_ds(zone)
 
-    def _dnssec_withdraw_ds(self, zone_name):
+    def _dnssec_withdraw_ds(self, zone):
+        zone_name = zone.name
         # Cloudflare keeps signing and publishes delete CDS/CDNSKEY records
         details = self._dnssec_patch(zone_name, 'disabled')
         self.log.info(
@@ -2170,7 +2154,8 @@ class CloudflareProvider(BaseProvider):
             details.get('status'),
         )
 
-    def _dnssec_stop_signing(self, zone_name):
+    def _dnssec_stop_signing(self, zone):
+        zone_name = zone.name
         # Cloudflare refuses the delete until the status is `disabled`, which
         # it reports once it no longer sees its DS at the parent. Core has
         # checked for a DS at the parent before letting this run.
@@ -2203,95 +2188,69 @@ class CloudflareProvider(BaseProvider):
         dnssec = meta.get('dnssec')
         if not dnssec:
             return
-        zone_name = plan.desired.name
+        zone = plan.desired
         for operation in dnssec['operations']:
             try:
                 method = self._DNSSEC_OPERATIONS[operation]
             except KeyError:
                 raise ProviderException(
                     f'{self.id}: unsupported DNSSEC operation {operation!r} '
-                    f'for {zone_name}'
+                    f'for {zone.name}'
                 )
-            getattr(self, method)(zone_name)
+            getattr(self, method)(zone)
 
-    @staticmethod
-    def _dnssec_key_tag(flags, protocol, algorithm, public_key):
-        rdata = rdata_from_text(
-            IN, DNSKEY, f'{flags} {protocol} {algorithm} {public_key}'
-        )
-        return key_id(rdata)
-
-    def dnssec_keys(self, zone):
-        '''
-        Read-only export of the zone's public DNSSEC key data.
-
-        Returns a dict with ``state``, the zone's observed DNSSEC state in
-        the same form as ``_dnssec_state``, and ``keys``, one entry per
-        DNSKEY Cloudflare publishes for the zone. Each key has ``flags``,
-        ``protocol``, ``algorithm``, ``public_key``, ``key_tag``, and
-        ``state``. The key signing key also has ``ds``, a list of
-        ``DsValue``-shaped dicts.
-
-        A zone that doesn't exist or isn't known to be signed has no keys.
-        Imported keys from other providers and private key material are never
-        included.
-        '''
+    def _dnssec_keys(self, zone):
+        # Each entry is built field by field, the ZSK list carries encrypted
+        # private key material in SigningKey that must never be passed on.
         zone_name = zone.name
         if zone_name not in self.zones:
-            return {'state': {'signing': False}, 'keys': []}
+            return []
         details = self._dnssec_details(zone_name)
         state = self._dnssec_state_from_details(zone_name, details)
         if state['signing'] is not True:
-            return {'state': state, 'keys': []}
+            return []
 
-        algorithm = int(details['algorithm'])
-        keys = [
-            {
-                'flags': details['flags'],
-                'protocol': 3,
-                'algorithm': algorithm,
-                'public_key': details['public_key'],
-                'key_tag': details['key_tag'],
-                'state': 'active',
-                'ds': [
-                    {
-                        'key_tag': details['key_tag'],
-                        'algorithm': algorithm,
-                        'digest_type': int(details['digest_type']),
-                        'digest': details['digest'],
-                    }
-                ],
-            }
-        ]
+        keys = []
+        # The KSK, the DNSKEY behind the DS Cloudflare reports. It's in use
+        # in every signing status, including while the DS is withdrawn.
+        if details.get('public_key'):
+            keys.append(
+                {
+                    'dnskey': {
+                        'flags': int(details['flags']),
+                        'protocol': 3,
+                        'algorithm': int(details['algorithm']),
+                        'public_key': details['public_key'],
+                    },
+                    'role': 'ksk',
+                    'state': 'active',
+                }
+            )
 
         zone_id = self.zones[zone_name]['id']
         resp = self._try_request('GET', f'/zones/{zone_id}/dnssec/zsk')
         for zsk in resp['result']:
             zsk_state = self._DNSSEC_ZSK_STATES.get(zsk.get('Tag'))
             if zsk_state is None:
-                # external (imported from another provider), revoked, removed
+                # external (imported from another signer), revoked, removed
                 continue
             dnskey = zsk['DNSKEY']
-            flags = dnskey['Flags']
-            protocol = dnskey['Protocol']
-            algorithm = dnskey['Algorithm']
-            public_key = dnskey['PublicKey']
-            # Only the public half, SigningKey carries (encrypted) private
-            # key material and must never leave here.
+            if not dnskey.get('PublicKey'):
+                continue
             keys.append(
                 {
-                    'flags': flags,
-                    'protocol': protocol,
-                    'algorithm': algorithm,
-                    'public_key': public_key,
-                    'key_tag': self._dnssec_key_tag(
-                        flags, protocol, algorithm, public_key
-                    ),
+                    'dnskey': {
+                        'flags': dnskey['Flags'],
+                        'protocol': dnskey['Protocol'],
+                        'algorithm': dnskey['Algorithm'],
+                        'public_key': dnskey['PublicKey'],
+                    },
+                    'role': 'zsk',
                     'state': zsk_state,
                 }
             )
 
-        return {'state': state, 'keys': keys}
+        return keys
 
     def _apply(self, plan):
         desired = plan.desired

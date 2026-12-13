@@ -327,7 +327,7 @@ zones:
   2. A later sync deletes DNSSEC at Cloudflare, which stops signing. octoDNS checks for a DS at the parent before it allows this step. Wait until the old DS's TTL has expired before running it. Cloudflare also refuses the delete while it still sees its DS. In that case the provider logs a warning, the zone stays signed, and a later sync retries.
 - A zone that's disabled at Cloudflare but not deleted is still signed. `enabled: true` sets it back to active, and `enabled: false` continues with the second step.
 
-`dnssec_keys(zone)` returns the zone's observed DNSSEC state and public key data: the key signing key with its DS, and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/).
+`dnssec_keys(zone)` returns the zone's public keys, each with its key tag, role, and state, and a DS record for the key signing key. The keys are the key signing key and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/). A ZSK tagged `publish` is reported as `published`. A zone that doesn't exist or isn't signed has no keys. Keys imported from other signers and private key material are never included.
 
 #### Required API Token Permissions
 
