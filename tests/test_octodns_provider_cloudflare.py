@@ -7296,6 +7296,15 @@ class TestCloudflareProviderDnssec(TestCase):
             },
             'role': 'ksk',
             'state': 'active',
+            # Cloudflare's own DS, passed on for core to check
+            'ds': [
+                {
+                    'key_tag': 55648,
+                    'algorithm': 13,
+                    'digest_type': 2,
+                    'digest': DNSSEC_DIGEST,
+                }
+            ],
         }
 
         def zsk(state):
@@ -7351,6 +7360,20 @@ class TestCloudflareProviderDnssec(TestCase):
             ]
             self.assertEqual(
                 [ksk, zsk('active')], provider._dnssec_keys(self.zone), status
+            )
+
+        # no DS reported, the KSK goes without one
+        ksk_without_ds = {k: v for k, v in ksk.items() if k != 'ds'}
+        for field in ('key_tag', 'digest_type', 'digest'):
+            details = dnssec_details('pending')
+            details[field] = None
+            provider = self.provider()
+            provider._request.side_effect = [
+                {'result': details},
+                {'result': []},
+            ]
+            self.assertEqual(
+                [ksk_without_ds], provider._dnssec_keys(self.zone), field
             )
 
         # signing, but no KSK public key yet
@@ -7414,6 +7437,22 @@ class TestCloudflareProviderDnssec(TestCase):
             )
             self.assertEqual(details['key_tag'], ds.key_tag)
             self.assertEqual(int(details['digest_type']), ds.digest_type)
+            self.assertEqual([13, 13, 13], [k['algorithm'] for k in keys])
+
+        # a DS from Cloudflare that doesn't match its DNSKEY is an error, here
+        # example.net.'s DS reported for unit.tests.
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': dnssec_details('active', digest=RFC6605_DIGEST)},
+            {'result': []},
+        ]
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(self.zone)
+        self.assertIn(
+            f"provider ds 55648 13 2 {RFC6605_DIGEST.lower()} doesn't match "
+            'its dnskey',
+            str(ctx.exception),
+        )
 
     # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')

@@ -2214,18 +2214,33 @@ class CloudflareProvider(BaseProvider):
         # The KSK, the DNSKEY behind the DS Cloudflare reports. It's in use
         # in every signing status, including while the DS is withdrawn.
         if details.get('public_key'):
-            keys.append(
-                {
-                    'dnskey': {
-                        'flags': int(details['flags']),
-                        'protocol': 3,
-                        'algorithm': int(details['algorithm']),
-                        'public_key': details['public_key'],
-                    },
-                    'role': 'ksk',
-                    'state': 'active',
-                }
-            )
+            algorithm = int(details['algorithm'])
+            ksk = {
+                'dnskey': {
+                    'flags': int(details['flags']),
+                    'protocol': 3,
+                    'algorithm': algorithm,
+                    'public_key': details['public_key'],
+                },
+                'role': 'ksk',
+                'state': 'active',
+            }
+            # Cloudflare's own DS for the KSK, which core checks against the
+            # DNSKEY, when it reports one
+            if (
+                details.get('key_tag') is not None
+                and details.get('digest_type')
+                and details.get('digest')
+            ):
+                ksk['ds'] = [
+                    {
+                        'key_tag': int(details['key_tag']),
+                        'algorithm': algorithm,
+                        'digest_type': int(details['digest_type']),
+                        'digest': details['digest'],
+                    }
+                ]
+            keys.append(ksk)
 
         zone_id = self.zones[zone_name]['id']
         resp = self._try_request('GET', f'/zones/{zone_id}/dnssec/zsk')
