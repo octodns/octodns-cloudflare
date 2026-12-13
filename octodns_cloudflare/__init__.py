@@ -2055,6 +2055,10 @@ class CloudflareProvider(BaseProvider):
     # Observed state for each of Cloudflare's DNSSEC statuses, as returned by
     # GET /zones/{id}/dnssec. Cloudflare signs in all of them except
     # `disabled` with a null `modified_on`, which is never enabled or deleted.
+    # This relies on the DELETE resetting `modified_on` to null, as
+    # Cloudflare's DNSSEC states page documents for a deleted zone. Were it
+    # left set, a deleted zone would look like one that's still signing and
+    # `enabled: false` would plan stop_signing again on every sync.
     # `pending` and `active`, and `pending-disabled` and `disabled`, differ
     # only in whether Cloudflare sees its DS at the parent. The disabled
     # statuses publish delete CDS/CDNSKEY records, a request to the parent to
@@ -2105,10 +2109,18 @@ class CloudflareProvider(BaseProvider):
         try:
             state = dict(self._DNSSEC_STATES[status])
         except KeyError:
-            raise ProviderException(
-                f'{self.id}: unexpected DNSSEC status {status!r} for '
-                f'{zone_name}'
+            # Hold until Cloudflare reports a status this understands
+            self.log.warning(
+                'unexpected DNSSEC status %r for %s, no DNSSEC change planned '
+                'until it changes',
+                status,
+                zone_name,
             )
+            return {
+                'signing': None,
+                'in_progress': True,
+                'provider_state': status,
+            }
         state['provider_state'] = status
         return state
 
@@ -2211,8 +2223,10 @@ class CloudflareProvider(BaseProvider):
             return []
 
         keys = []
-        # The KSK, the DNSKEY behind the DS Cloudflare reports. It's in use
-        # in every signing status, including while the DS is withdrawn.
+        # The KSK, the DNSKEY behind the DS Cloudflare reports. Cloudflare
+        # keeps signing with it while the DS is withdrawn, but it's on its
+        # way out then, and its DS mustn't be published, so it's retired.
+        ksk_state = 'retired' if state['ds_withdrawal_requested'] else 'active'
         if details.get('public_key'):
             algorithm = int(details['algorithm'])
             ksk = {
@@ -2223,7 +2237,7 @@ class CloudflareProvider(BaseProvider):
                     'public_key': details['public_key'],
                 },
                 'role': 'ksk',
-                'state': 'active',
+                'state': ksk_state,
             }
             # Cloudflare's own DS for the KSK, which core checks against the
             # DNSKEY, when it reports one

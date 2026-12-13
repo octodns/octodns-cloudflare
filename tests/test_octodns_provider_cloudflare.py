@@ -6886,6 +6886,13 @@ def dnssec_details(
     }
 
 
+# The details Cloudflare reports after the DELETE, as for a zone that never
+# had DNSSEC enabled: its DNSSEC states page documents a deleted zone as
+# `disabled` with a null `modified_on`. Not verified against the live API.
+# https://developers.cloudflare.com/dns/dnssec/dnssec-states/
+DNSSEC_DELETED = dnssec_details('disabled', None)
+
+
 def dnssec_zsk(tag, flags=256, public_key=DNSSEC_ZSK):
     # Field names from Cloudflare's ZSK list schema, including the private
     # key fields the export must drop
@@ -7027,12 +7034,21 @@ class TestCloudflareProviderDnssec(TestCase):
                 )
 
         provider = self.provider()
+        # an unknown status holds, rather than failing the plan
         provider._request.return_value = {'result': dnssec_details('bogus')}
-        with self.assertRaises(ProviderException) as ctx:
-            provider._dnssec_state(self.zone)
-        self.assertEqual(
-            "test: unexpected DNSSEC status 'bogus' for unit.tests.",
-            str(ctx.exception),
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            self.assertEqual(
+                {
+                    'signing': None,
+                    'in_progress': True,
+                    'provider_state': 'bogus',
+                },
+                provider._dnssec_state(self.zone),
+            )
+        self.assertIn(
+            "unexpected DNSSEC status 'bogus' for unit.tests., no DNSSEC "
+            'change planned until it changes',
+            logs.output[0],
         )
 
     def test_plan_meta(self):
@@ -7114,6 +7130,8 @@ class TestCloudflareProviderDnssec(TestCase):
         del provider._dnssec_log_ds
         provider._request.side_effect = [
             {'result': dnssec_details('pending')},
+            # _dnssec_state
+            {'result': dnssec_details('pending')},
             # _dnssec_keys
             {'result': dnssec_details('pending')},
             {'result': [dnssec_zsk('active')]},
@@ -7124,6 +7142,7 @@ class TestCloudflareProviderDnssec(TestCase):
             [
                 call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
                 call('GET', '/zones/42/dnssec'),
+                call('GET', '/zones/42/dnssec'),
                 call('GET', '/zones/42/dnssec/zsk'),
             ],
             provider._request.call_args_list,
@@ -7133,12 +7152,24 @@ class TestCloudflareProviderDnssec(TestCase):
         self.assertEqual(1, len(ds_logs))
         self.assertIn(f'55648 13 2 {DNSSEC_DIGEST.lower()}', ds_logs[0])
 
-        # keys lookup failing doesn't fail the apply
+        # an unknown status after enabling, no DS yet
         provider = self.provider()
         del provider._dnssec_log_ds
         provider._request.side_effect = [
             {'result': dnssec_details('pending')},
             {'result': dnssec_details('bogus')},
+        ]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider.apply(dnssec_plan(self.zone, ['enable']))
+        self.assertIn('not ready to publish at the parent', logs.output[-1])
+
+        # keys lookup failing doesn't fail the apply
+        provider = self.provider()
+        del provider._dnssec_log_ds
+        provider._request.side_effect = [
+            {'result': dnssec_details('pending')},
+            {'result': dnssec_details('pending')},
+            {'result': {}},
         ]
         with self.assertLogs(provider.log, 'WARNING') as logs:
             provider.apply(dnssec_plan(self.zone, ['enable']))
@@ -7351,15 +7382,23 @@ class TestCloudflareProviderDnssec(TestCase):
         self.assertNotIn('PRIVATE', repr(keys))
         self.assertNotIn('kek', repr(keys))
 
-        # still signing while the DS is withdrawn, the keys stay available
-        for status in ('pending', 'pending-disabled', 'disabled'):
+        # still signing while the DS is withdrawn, the keys stay available,
+        # but the KSK is retired, its DS mustn't be published
+        ksk_retired = {**ksk, 'state': 'retired'}
+        for status, expected_ksk in (
+            ('pending', ksk),
+            ('pending-disabled', ksk_retired),
+            ('disabled', ksk_retired),
+        ):
             provider = self.provider()
             provider._request.side_effect = [
                 {'result': dnssec_details(status)},
                 {'result': [dnssec_zsk('active')]},
             ]
             self.assertEqual(
-                [ksk, zsk('active')], provider._dnssec_keys(self.zone), status
+                [expected_ksk, zsk('active')],
+                provider._dnssec_keys(self.zone),
+                status,
             )
 
         # no DS reported, the KSK goes without one
@@ -7393,7 +7432,11 @@ class TestCloudflareProviderDnssec(TestCase):
         provider._request.assert_not_called()
 
         # never enabled or deleted, and unknown
-        for status, modified_on in (('disabled', None), ('error', SIGNED_ON)):
+        for status, modified_on in (
+            ('disabled', None),
+            ('error', SIGNED_ON),
+            ('bogus', SIGNED_ON),
+        ):
             provider = self.provider()
             provider._request.return_value = {
                 'result': dnssec_details(status, modified_on)
@@ -7470,9 +7513,13 @@ class TestCloudflareProviderDnssec(TestCase):
             # one step per sync, the withdrawal first
             (False, ('pending', SIGNED_ON), ['withdraw_ds']),
             (False, ('active', SIGNED_ON), ['withdraw_ds']),
-            (False, ('pending-disabled', SIGNED_ON), ['stop_signing']),
+            # held while Cloudflare still sees its DS, see below
+            (False, ('pending-disabled', SIGNED_ON), None),
             (False, ('disabled', SIGNED_ON), ['stop_signing']),
             (False, ('error', SIGNED_ON), ['withdraw_ds']),
+            # an unknown status holds either way
+            (True, ('bogus', SIGNED_ON), None),
+            (False, ('bogus', SIGNED_ON), None),
         ):
             desired = Zone('unit.tests.', [], dnssec={'enabled': enabled})
             provider = self.provider()
@@ -7492,6 +7539,33 @@ class TestCloudflareProviderDnssec(TestCase):
             self.assertEqual(
                 status, plan.meta['dnssec']['state']['provider_state'], msg
             )
+
+        # disabling while Cloudflare still sees its DS at the parent holds
+        # stop_signing with a warning, the sync isn't aborted
+        desired = Zone('unit.tests.', [], dnssec={'enabled': False})
+        provider = self.provider()
+        provider._request.side_effect = [
+            self.empty_records(),
+            self.empty_records(),
+            {'result': dnssec_details('pending-disabled')},
+        ]
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertIsNone(provider.plan(desired))
+        self.assertIn(
+            'Not stopping DNSSEC signing for unit.tests., the provider still '
+            'sees a DS for the zone at its parent',
+            '\n'.join(logs.output),
+        )
+
+        # once deleted Cloudflare reports the zone like one that never had
+        # DNSSEC, there's nothing more to do
+        provider = self.provider()
+        provider._request.side_effect = [
+            self.empty_records(),
+            self.empty_records(),
+            {'result': DNSSEC_DELETED},
+        ]
+        self.assertIsNone(provider.plan(desired))
 
         # a zone that doesn't exist yet
         provider = self.provider(zones={})
