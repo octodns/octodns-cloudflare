@@ -2923,7 +2923,13 @@ class TestCloudflareProvider(TestCase):
         desired = Zone('unit.tests.', [])
         desired.add_record(self._region_record(desired, region='eu'))
         existing = Zone('unit.tests.', [])
-        plan = Mock(desired=desired, existing=existing, changes=[], meta=None)
+        plan = Mock(
+            desired=desired,
+            existing=existing,
+            changes=[],
+            meta=None,
+            dnssec_meta=None,
+        )
         provider._apply(plan)
 
         for call_obj in provider._try_request.call_args_list:
@@ -2937,7 +2943,13 @@ class TestCloudflareProvider(TestCase):
         desired.add_record(self._region_record(desired, region='eu'))
         existing = Zone('unit.tests.', [])
         existing.add_record(self._region_record(existing, region=None))
-        plan = Mock(desired=desired, existing=existing, changes=[], meta=None)
+        plan = Mock(
+            desired=desired,
+            existing=existing,
+            changes=[],
+            meta=None,
+            dnssec_meta=None,
+        )
         provider._apply(plan)
         self.assertEqual(
             [
@@ -6820,3 +6832,808 @@ class TestCloudflareProviderRecordIndex(TestCase):
         self.assertEqual(
             {'deletes': [{'id': 'a1'}], 'puts': [], 'posts': []}, ops
         )
+
+
+# Core's DNSSEC contract with observed state, operations and key export,
+# unreleased at the time of writing
+octodns_supports_dnssec = hasattr(CloudflareProvider, '_dnssec_log_ds')
+
+# RFC 6605 section 6.1 example KSK, key tag 55648
+DNSSEC_KSK = (
+    'GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+'
+    'Wi9xMWyQLc8NAA=='
+)
+# Its SHA-256 DS digest for unit.tests., upper case as Cloudflare reports it
+DNSSEC_DIGEST = (
+    '261AF60BC169C889555E200DD73199A5130E6C95E0BCF7257B69C4FBBC7A4E6B'
+)
+# The RFC's own SHA-256 DS digest, for example.net.
+RFC6605_DIGEST = (
+    'B4C8C1FE2E7477127B27115656AD6256F424625BF5C1E2770CE6D6E37DF61D17'
+)
+# Reused as a ZSK, its key tag with flags 256 is 55647
+DNSSEC_ZSK = DNSSEC_KSK
+
+
+def dnssec_details(
+    status='active',
+    modified_on='2026-12-01T00:00:00Z',
+    zone_name='unit.tests.',
+    digest=DNSSEC_DIGEST,
+):
+    # Field names and types from Cloudflare's DNSSEC details schema
+    # https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/methods/get/
+    if modified_on is None:
+        return {
+            'status': status,
+            'modified_on': None,
+            'algorithm': None,
+            'digest': None,
+            'digest_algorithm': None,
+            'digest_type': None,
+            'ds': None,
+            'flags': None,
+            'key_tag': None,
+            'key_type': None,
+            'public_key': None,
+            'dnssec_multi_signer': False,
+            'dnssec_presigned': False,
+            'dnssec_use_nsec3': False,
+        }
+    return {
+        'status': status,
+        'modified_on': modified_on,
+        'algorithm': '13',
+        'digest': digest,
+        'digest_algorithm': 'SHA256',
+        'digest_type': '2',
+        'ds': f'{zone_name} 3600 IN DS 55648 13 2 {digest}',
+        'flags': 257,
+        'key_tag': 55648,
+        'key_type': 'ECDSAP256SHA256',
+        'public_key': DNSSEC_KSK,
+        'dnssec_multi_signer': False,
+        'dnssec_presigned': False,
+        'dnssec_use_nsec3': False,
+    }
+
+
+# The details Cloudflare reports after the DELETE, as for a zone that never
+# had DNSSEC enabled: its DNSSEC states page documents a deleted zone as
+# `disabled` with a null `modified_on`. Not verified against the live API.
+# https://developers.cloudflare.com/dns/dnssec/dnssec-states/
+DNSSEC_DELETED = dnssec_details('disabled', None)
+
+
+def dnssec_zsk(tag, flags=256, public_key=DNSSEC_ZSK):
+    # Field names from Cloudflare's ZSK list schema, including the private
+    # key fields the export must drop
+    # https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/
+    return {
+        'DNSKEY': {
+            'Algorithm': 13,
+            'Flags': flags,
+            'Hdr': {
+                'Class': 1,
+                'Name': 'unit.tests.',
+                'Rdlength': 0,
+                'Rrtype': 48,
+                'Ttl': 3600,
+            },
+            'Protocol': 3,
+            'PublicKey': public_key,
+        },
+        'Location': 'vault',
+        'Name': f'zsk-{tag}',
+        'SigningKey': {
+            'kek': 'kek-name',
+            'privkey': 'ENCRYPTED-PRIVATE-KEY',
+            'pubkey': public_key,
+        },
+        'Tag': tag,
+    }
+
+
+def dnssec_zone():
+    zone = Zone('unit.tests.', [])
+    # Set directly, versions of octoDNS without DNSSEC support don't take it
+    zone.dnssec = {'enabled': True}
+    return zone
+
+
+def dnssec_plan(zone, operations, changes=None):
+    plan = Plan(
+        zone,
+        zone,
+        changes or [],
+        True,
+        meta={
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': True,
+                'operations': operations,
+            }
+        },
+    )
+    # TODO(dnssec): remove this fallback once octodns core with DNSSEC support is released
+    if not hasattr(Plan, 'dnssec_meta'):
+        plan.dnssec_meta = plan.meta
+    return plan
+
+
+SIGNED_ON = '2026-12-01T00:00:00Z'
+
+
+class TestCloudflareProviderDnssec(TestCase):
+    zone = dnssec_zone()
+
+    def provider(self, zones=None):
+        provider = CloudflareProvider('test', 'email', 'token', retry_period=0)
+        provider._zones = (
+            {'unit.tests.': {'id': '42', 'name_servers': []}}
+            if zones is None
+            else zones
+        )
+        provider._request = Mock()
+        # core's DS logging, called after enabling, see test_apply_enable_log_ds
+        provider._dnssec_log_ds = Mock()
+        return provider
+
+    def test_class_attributes(self):
+        self.assertTrue(CloudflareProvider.SUPPORTS_DNSSEC)
+        self.assertTrue(CloudflareProvider.SUPPORTS_DNSSEC_DS_WITHDRAWAL)
+        # only defined by versions of octoDNS with DNSSEC support
+        self.assertFalse(
+            getattr(CloudflareProvider, 'SUPPORTS_DNSSEC_MULTI_SIGNER', False)
+        )
+        self.assertFalse(CloudflareInternalProvider.SUPPORTS_DNSSEC)
+        self.assertFalse(
+            CloudflareInternalProvider.SUPPORTS_DNSSEC_DS_WITHDRAWAL
+        )
+
+    def test_dnssec_state(self):
+        # a zone that doesn't exist yet isn't signed, and makes no call
+        provider = self.provider(zones={})
+        self.assertEqual({'signing': False}, provider._dnssec_state(self.zone))
+        provider._request.assert_not_called()
+
+        for status, modified_on, expected in (
+            # never enabled, or deleted
+            ('disabled', None, {'signing': False}),
+            (
+                'pending',
+                SIGNED_ON,
+                {
+                    'signing': True,
+                    'ds_withdrawal_requested': False,
+                    'parent_ds_seen': False,
+                },
+            ),
+            (
+                'active',
+                SIGNED_ON,
+                {
+                    'signing': True,
+                    'ds_withdrawal_requested': False,
+                    'parent_ds_seen': True,
+                },
+            ),
+            (
+                'pending-disabled',
+                SIGNED_ON,
+                {
+                    'signing': True,
+                    'ds_withdrawal_requested': True,
+                    'parent_ds_seen': True,
+                },
+            ),
+            (
+                'disabled',
+                SIGNED_ON,
+                {
+                    'signing': True,
+                    'ds_withdrawal_requested': True,
+                    'parent_ds_seen': False,
+                },
+            ),
+            # undocumented, signing state unknown
+            ('error', SIGNED_ON, {'signing': None}),
+        ):
+            # observed state never depends on the desired config
+            for dnssec in ({'enabled': True}, {'enabled': False}):
+                zone = Zone('unit.tests.', [])
+                zone.dnssec = dnssec
+                provider = self.provider()
+                provider._request.return_value = {
+                    'result': dnssec_details(status, modified_on)
+                }
+                self.assertEqual(
+                    {**expected, 'provider_state': status},
+                    provider._dnssec_state(zone),
+                    f'{status} {modified_on} {dnssec}',
+                )
+                provider._request.assert_called_once_with(
+                    'GET', '/zones/42/dnssec'
+                )
+
+        provider = self.provider()
+        # an unknown status holds, rather than failing the plan
+        provider._request.return_value = {'result': dnssec_details('bogus')}
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            self.assertEqual(
+                {
+                    'signing': None,
+                    'in_progress': True,
+                    'provider_state': 'bogus',
+                },
+                provider._dnssec_state(self.zone),
+            )
+        self.assertIn(
+            "unexpected DNSSEC status 'bogus' for unit.tests., no DNSSEC "
+            'change planned until it changes',
+            logs.output[0],
+        )
+
+    def test_plan_meta(self):
+        provider = self.provider()
+        existing = Zone('unit.tests.', [])
+
+        # no plan_type and no DNSSEC change
+        provider._plan_dnssec_meta = Mock(return_value=None)
+        self.assertIsNone(provider._plan_meta(existing, self.zone, []))
+        provider._plan_dnssec_meta.assert_called_once_with(self.zone)
+
+        # DNSSEC change only
+        dnssec = {
+            'dnssec': {
+                'state': {'signing': False},
+                'enabled': True,
+                'operations': ['enable'],
+            }
+        }
+        provider._plan_dnssec_meta = Mock(return_value=dnssec)
+        self.assertEqual(dnssec, provider._plan_meta(existing, self.zone, []))
+
+        # merged with a Cloudflare plan change
+        provider.plan_type = 'enterprise'
+        provider._zones['unit.tests.']['cloudflare_plan'] = 'pro'
+        self.assertEqual(
+            {
+                'cloudflare_plan': {'current': 'pro', 'desired': 'enterprise'},
+                **dnssec,
+            },
+            provider._plan_meta(existing, self.zone, []),
+        )
+
+        # a version of octoDNS without the DNSSEC hook
+        provider._plan_dnssec_meta = None
+        self.assertEqual(
+            {'cloudflare_plan': {'current': 'pro', 'desired': 'enterprise'}},
+            provider._plan_meta(existing, self.zone, []),
+        )
+
+    def test_apply_enable(self):
+        provider = self.provider()
+        provider._request.return_value = {'result': dnssec_details('pending')}
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            self.assertEqual(
+                0, provider.apply(dnssec_plan(self.zone, ['enable']))
+            )
+        # a signing-only plan makes no record calls, just the PATCH
+        provider._request.assert_called_once_with(
+            'PATCH', '/zones/42/dnssec', data={'status': 'active'}
+        )
+        self.assertIn(
+            'enabled DNSSEC for unit.tests., status=pending', logs.output[-1]
+        )
+        # then core logs the DS
+        provider._dnssec_log_ds.assert_called_once_with(self.zone)
+
+        # no usable response doesn't fail the apply
+        for resp in ({}, None):
+            provider = self.provider()
+            provider._request.return_value = resp
+            provider.apply(dnssec_plan(self.zone, ['enable']))
+            provider._dnssec_log_ds.assert_called_once_with(self.zone)
+
+        # likewise for the withdrawal, which doesn't log a DS
+        provider = self.provider()
+        provider._request.return_value = {}
+        provider.apply(dnssec_plan(self.zone, ['withdraw_ds']))
+        provider._request.assert_called_once_with(
+            'PATCH', '/zones/42/dnssec', data={'status': 'disabled'}
+        )
+        provider._dnssec_log_ds.assert_not_called()
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_enable_log_ds(self):
+        provider = self.provider()
+        # core's real DS logging
+        del provider._dnssec_log_ds
+        provider._request.side_effect = [
+            {'result': dnssec_details('pending')},
+            # _dnssec_state
+            {'result': dnssec_details('pending')},
+            # _dnssec_keys
+            {'result': dnssec_details('pending')},
+            {'result': [dnssec_zsk('active')]},
+        ]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider.apply(dnssec_plan(self.zone, ['enable']))
+        self.assertEqual(
+            [
+                call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
+                call('GET', '/zones/42/dnssec'),
+                call('GET', '/zones/42/dnssec'),
+                call('GET', '/zones/42/dnssec/zsk'),
+            ],
+            provider._request.call_args_list,
+        )
+        # only the KSK's DS
+        ds_logs = [line for line in logs.output if "DS for unit.tests." in line]
+        self.assertEqual(1, len(ds_logs))
+        self.assertIn(f'55648 13 2 {DNSSEC_DIGEST.lower()}', ds_logs[0])
+
+        # an unknown status after enabling, no DS yet
+        provider = self.provider()
+        del provider._dnssec_log_ds
+        provider._request.side_effect = [
+            {'result': dnssec_details('pending')},
+            {'result': dnssec_details('bogus')},
+        ]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider.apply(dnssec_plan(self.zone, ['enable']))
+        self.assertIn('not ready to publish at the parent', logs.output[-1])
+
+        # keys lookup failing doesn't fail the apply
+        provider = self.provider()
+        del provider._dnssec_log_ds
+        provider._request.side_effect = [
+            {'result': dnssec_details('pending')},
+            {'result': dnssec_details('pending')},
+            {'result': {}},
+        ]
+        with self.assertLogs(provider.log, 'WARNING') as logs:
+            provider.apply(dnssec_plan(self.zone, ['enable']))
+        self.assertIn('DS records not logged', logs.output[-1])
+
+    def test_apply_enable_new_zone(self):
+        provider = self.provider(zones={})
+        provider._request.side_effect = [
+            # zone create
+            {
+                'result': {
+                    'id': '42',
+                    'name_servers': ['a.ns.cloudflare.com'],
+                    'plan': {'legacy_id': 'free'},
+                }
+            },
+            {'result': dnssec_details('pending')},
+        ]
+        provider.apply(dnssec_plan(self.zone, ['enable']))
+        self.assertEqual(
+            [
+                call(
+                    'POST',
+                    '/zones',
+                    data={'name': 'unit.tests', 'jump_start': False},
+                ),
+                call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
+            ],
+            provider._request.call_args_list,
+        )
+
+    def test_apply_enable_with_records(self):
+        provider = self.provider()
+        record = Record.new(
+            self.zone, 'www', {'ttl': 300, 'type': 'A', 'value': '1.2.3.4'}
+        )
+        provider._request.side_effect = [
+            {'result': {}},  # batch
+            {'result': dnssec_details('pending')},
+        ]
+        provider.apply(
+            dnssec_plan(self.zone, ['enable'], changes=[Create(record)])
+        )
+        # records first, then signing
+        self.assertEqual(
+            [
+                ('POST', '/zones/42/dns_records/batch'),
+                ('PATCH', '/zones/42/dnssec'),
+            ],
+            [c[0] for c in provider._request.call_args_list],
+        )
+
+    def test_apply_withdraw_ds(self):
+        provider = self.provider()
+        provider._request.return_value = {
+            'result': dnssec_details('pending-disabled')
+        }
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider.apply(dnssec_plan(self.zone, ['withdraw_ds']))
+        # only the PATCH, signing continues
+        provider._request.assert_called_once_with(
+            'PATCH', '/zones/42/dnssec', data={'status': 'disabled'}
+        )
+        self.assertIn(
+            'requested withdrawal of the DS for unit.tests., Cloudflare keeps '
+            'signing, status=pending-disabled',
+            logs.output[-1],
+        )
+
+    def test_apply_stop_signing(self):
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': dnssec_details('disabled')},
+            {'result': 'ok'},
+        ]
+        with self.assertLogs(provider.log, 'INFO') as logs:
+            provider.apply(dnssec_plan(self.zone, ['stop_signing']))
+        self.assertEqual(
+            [
+                call('GET', '/zones/42/dnssec'),
+                call('DELETE', '/zones/42/dnssec'),
+            ],
+            provider._request.call_args_list,
+        )
+        self.assertIn('stopped signing unit.tests.', logs.output[-1])
+
+        # Cloudflare still sees its DS, it would refuse the delete
+        for status in ('pending-disabled', 'active'):
+            provider = self.provider()
+            provider._request.return_value = {'result': dnssec_details(status)}
+            with self.assertLogs(provider.log, 'WARNING') as logs:
+                provider.apply(dnssec_plan(self.zone, ['stop_signing']))
+            provider._request.assert_called_once_with('GET', '/zones/42/dnssec')
+            self.assertIn(
+                f'DNSSEC for unit.tests. is {status}, Cloudflare only stops '
+                'signing once it no longer sees its DS at the parent',
+                logs.output[0],
+            )
+
+    def test_apply_operations_in_order(self):
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': dnssec_details('pending-disabled')},
+            {'result': dnssec_details('pending')},
+        ]
+        provider.apply(dnssec_plan(self.zone, ['withdraw_ds', 'enable']))
+        self.assertEqual(
+            [
+                call('PATCH', '/zones/42/dnssec', data={'status': 'disabled'}),
+                call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
+            ],
+            provider._request.call_args_list,
+        )
+
+        provider = self.provider()
+        with self.assertRaises(ProviderException) as ctx:
+            provider.apply(dnssec_plan(self.zone, ['rotate']))
+        self.assertEqual(
+            "test: unsupported DNSSEC operation 'rotate' for unit.tests.",
+            str(ctx.exception),
+        )
+        provider._request.assert_not_called()
+
+    def test_apply_without_dnssec_meta(self):
+        provider = self.provider()
+        record = Record.new(
+            self.zone, 'www', {'ttl': 300, 'type': 'A', 'value': '1.2.3.4'}
+        )
+        provider._request.return_value = {'result': {}}
+        plans = []
+        # no meta at all, and meta without dnssec
+        for meta in (None, {'cloudflare_plan': {}}):
+            plans.append(
+                Plan(self.zone, self.zone, [Create(record)], True, meta=meta)
+            )
+        # a plan object from a version of octoDNS without Plan.meta
+        plan = Plan(self.zone, self.zone, [Create(record)], True)
+        del plan.meta
+        plans.append(plan)
+        for plan in plans:
+            provider._request.reset_mock()
+            provider._apply(plan)
+            provider._request.assert_called_once()
+            self.assertEqual(
+                '/zones/42/dns_records/batch', provider._request.call_args[0][1]
+            )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_dnssec_meta(self):
+        # DNSSEC operations in the meta of a plan whose desired zone doesn't
+        # configure DNSSEC aren't core's, Plan.dnssec_meta ignores them and
+        # so does apply
+        provider = self.provider()
+        record = Record.new(
+            self.zone, 'www', {'ttl': 300, 'type': 'A', 'value': '1.2.3.4'}
+        )
+        provider._request.return_value = {'result': {}}
+        zone = Zone('unit.tests.', [])
+        plan = dnssec_plan(zone, ['stop_signing'], changes=[Create(record)])
+        self.assertIsNone(plan.dnssec_meta)
+        provider._apply(plan)
+        provider._request.assert_called_once()
+        self.assertEqual(
+            '/zones/42/dns_records/batch', provider._request.call_args[0][1]
+        )
+
+        # a plan core built, with its DnssecOperation members, is applied
+        provider = self.provider()
+        provider._request.side_effect = [
+            # records and pagerules
+            self.empty_records(),
+            self.empty_records(),
+            {'result': dnssec_details('disabled', None)},
+            # the enable
+            {'result': dnssec_details('pending')},
+        ]
+        plan = provider.plan(dnssec_zone())
+        self.assertEqual(['enable'], plan.dnssec_meta['dnssec']['operations'])
+        provider.apply(plan)
+        self.assertEqual(
+            call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
+            provider._request.call_args,
+        )
+        provider._dnssec_log_ds.assert_called_once()
+
+    def test_dnssec_keys_hook(self):
+        ksk = {
+            'dnskey': {
+                'flags': 257,
+                'protocol': 3,
+                'algorithm': 13,
+                'public_key': DNSSEC_KSK,
+            },
+            'role': 'ksk',
+            'state': 'active',
+            # Cloudflare's own DS, passed on for core to check
+            'ds': [
+                {
+                    'key_tag': 55648,
+                    'algorithm': 13,
+                    'digest_type': 2,
+                    'digest': DNSSEC_DIGEST,
+                }
+            ],
+        }
+
+        def zsk(state):
+            return {
+                'dnskey': {
+                    'flags': 256,
+                    'protocol': 3,
+                    'algorithm': 13,
+                    'public_key': DNSSEC_ZSK,
+                },
+                'role': 'zsk',
+                'state': state,
+            }
+
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': dnssec_details('active')},
+            {
+                'result': [
+                    dnssec_zsk('active'),
+                    dnssec_zsk('publish'),
+                    dnssec_zsk('retired'),
+                    # none of these are Cloudflare's to export
+                    dnssec_zsk('external'),
+                    dnssec_zsk('revoked'),
+                    dnssec_zsk('removed'),
+                    # no public key yet
+                    dnssec_zsk('publish', public_key=None),
+                ]
+            },
+        ]
+        keys = provider._dnssec_keys(self.zone)
+        self.assertEqual(
+            [ksk, zsk('active'), zsk('published'), zsk('retired')], keys
+        )
+        self.assertEqual(
+            [
+                call('GET', '/zones/42/dnssec'),
+                call('GET', '/zones/42/dnssec/zsk'),
+            ],
+            provider._request.call_args_list,
+        )
+        # no private key material anywhere in the export
+        self.assertNotIn('PRIVATE', repr(keys))
+        self.assertNotIn('kek', repr(keys))
+
+        # still signing with the KSK while the DS is withdrawn, the zone's
+        # ds_withdrawal_requested keeps its DS from being published
+        for status in ('pending', 'pending-disabled', 'disabled'):
+            provider = self.provider()
+            provider._request.side_effect = [
+                {'result': dnssec_details(status)},
+                {'result': [dnssec_zsk('active')]},
+            ]
+            self.assertEqual(
+                [ksk, zsk('active')], provider._dnssec_keys(self.zone), status
+            )
+
+        # no DS reported, the KSK goes without one
+        ksk_without_ds = {k: v for k, v in ksk.items() if k != 'ds'}
+        for field in ('key_tag', 'digest_type', 'digest'):
+            details = dnssec_details('pending')
+            details[field] = None
+            provider = self.provider()
+            provider._request.side_effect = [
+                {'result': details},
+                {'result': []},
+            ]
+            self.assertEqual(
+                [ksk_without_ds], provider._dnssec_keys(self.zone), field
+            )
+
+        # signing, but no KSK public key yet
+        details = dnssec_details('pending')
+        details['public_key'] = None
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': details},
+            {'result': [dnssec_zsk('active')]},
+        ]
+        self.assertEqual([zsk('active')], provider._dnssec_keys(self.zone))
+
+    def test_dnssec_keys_hook_unsigned(self):
+        # zone doesn't exist
+        provider = self.provider(zones={})
+        self.assertEqual([], provider._dnssec_keys(self.zone))
+        provider._request.assert_not_called()
+
+        # never enabled or deleted, and unknown
+        for status, modified_on in (
+            ('disabled', None),
+            ('error', SIGNED_ON),
+            ('bogus', SIGNED_ON),
+        ):
+            provider = self.provider()
+            provider._request.return_value = {
+                'result': dnssec_details(status, modified_on)
+            }
+            self.assertEqual([], provider._dnssec_keys(self.zone))
+            provider._request.assert_called_once_with('GET', '/zones/42/dnssec')
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_dnssec_keys(self):
+        # through core, which validates the entries and adds key tags and DS
+        for zone, digest in (
+            (self.zone, DNSSEC_DIGEST),
+            (Zone('example.net.', []), RFC6605_DIGEST),
+        ):
+            provider = self.provider(
+                zones={zone.name: {'id': '42', 'name_servers': []}}
+            )
+            details = dnssec_details(
+                'active', zone_name=zone.name, digest=digest
+            )
+            provider._request.side_effect = [
+                {'result': details},
+                {'result': [dnssec_zsk('active'), dnssec_zsk('publish')]},
+            ]
+            keys = provider.dnssec_keys(zone)
+            self.assertEqual(
+                [
+                    ('ksk', 'active', 55648),
+                    ('zsk', 'active', 55647),
+                    ('zsk', 'published', 55647),
+                ],
+                [(k['role'], k['state'], k['key_tag']) for k in keys],
+            )
+            self.assertEqual([], keys[1]['ds'])
+            self.assertEqual([], keys[2]['ds'])
+            # core's DS for the KSK is the one Cloudflare reports
+            (ds,) = keys[0]['ds']
+            self.assertEqual(
+                details['ds'].split(' IN DS ')[1].lower(), ds.to_rdata_text()
+            )
+            self.assertEqual(details['key_tag'], ds.key_tag)
+            self.assertEqual(int(details['digest_type']), ds.digest_type)
+            self.assertEqual([13, 13, 13], [k['algorithm'] for k in keys])
+
+        # a DS from Cloudflare that doesn't match its DNSKEY is an error, here
+        # example.net.'s DS reported for unit.tests.
+        provider = self.provider()
+        provider._request.side_effect = [
+            {'result': dnssec_details('active', digest=RFC6605_DIGEST)},
+            {'result': []},
+        ]
+        with self.assertRaises(ProviderException) as ctx:
+            provider.dnssec_keys(self.zone)
+        self.assertIn(
+            f"provider ds 55648 13 2 {RFC6605_DIGEST.lower()} doesn't match "
+            'its dnskey',
+            str(ctx.exception),
+        )
+
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_plan_operations(self):
+        # core's default operations, driven by Cloudflare's states
+        never = ('disabled', None)
+        for enabled, (status, modified_on), operations in (
+            (True, never, ['enable']),
+            (True, ('pending', SIGNED_ON), None),
+            (True, ('active', SIGNED_ON), None),
+            (True, ('pending-disabled', SIGNED_ON), ['enable']),
+            (True, ('disabled', SIGNED_ON), ['enable']),
+            (True, ('error', SIGNED_ON), ['enable']),
+            (False, never, None),
+            # one step per sync, the withdrawal first
+            (False, ('pending', SIGNED_ON), ['withdraw_ds']),
+            (False, ('active', SIGNED_ON), ['withdraw_ds']),
+            # held while Cloudflare still sees its DS, see below
+            (False, ('pending-disabled', SIGNED_ON), None),
+            (False, ('disabled', SIGNED_ON), ['stop_signing']),
+            (False, ('error', SIGNED_ON), ['withdraw_ds']),
+            # an unknown status holds either way
+            (True, ('bogus', SIGNED_ON), None),
+            (False, ('bogus', SIGNED_ON), None),
+        ):
+            desired = Zone('unit.tests.', [], dnssec={'enabled': enabled})
+            provider = self.provider()
+            provider._request.side_effect = [
+                # records and pagerules
+                self.empty_records(),
+                self.empty_records(),
+                {'result': dnssec_details(status, modified_on)},
+            ]
+            plan = provider.plan(desired)
+            msg = f'{enabled} {status} {modified_on}'
+            if operations is None:
+                self.assertIsNone(plan, msg)
+                continue
+            self.assertEqual([], plan.changes, msg)
+            self.assertEqual(operations, plan.meta['dnssec']['operations'], msg)
+            self.assertEqual(
+                status, plan.meta['dnssec']['state']['provider_state'], msg
+            )
+
+        # disabling while Cloudflare still sees its DS at the parent holds
+        # stop_signing with a warning, the sync isn't aborted
+        desired = Zone('unit.tests.', [], dnssec={'enabled': False})
+        provider = self.provider()
+        provider._request.side_effect = [
+            self.empty_records(),
+            self.empty_records(),
+            {'result': dnssec_details('pending-disabled')},
+        ]
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertIsNone(provider.plan(desired))
+        self.assertIn(
+            'Not stopping DNSSEC signing for unit.tests., the provider still '
+            'sees a DS for the zone at its parent',
+            '\n'.join(logs.output),
+        )
+
+        # once deleted Cloudflare reports the zone like one that never had
+        # DNSSEC, there's nothing more to do
+        provider = self.provider()
+        provider._request.side_effect = [
+            self.empty_records(),
+            self.empty_records(),
+            {'result': DNSSEC_DELETED},
+        ]
+        self.assertIsNone(provider.plan(desired))
+
+        # a zone that doesn't exist yet
+        provider = self.provider(zones={})
+        desired = Zone('unit.tests.', [], dnssec={'enabled': True})
+        plan = provider.plan(desired)
+        self.assertEqual(['enable'], plan.meta['dnssec']['operations'])
+
+        # unconfigured, no DNSSEC lookup at all
+        provider = self.provider()
+        provider._request.side_effect = [self.empty_records()] * 2
+        self.assertIsNone(provider.plan(Zone('unit.tests.', [])))
+        self.assertEqual(2, provider._request.call_count)
+
+    @staticmethod
+    def empty_records():
+        return {'result': [], 'result_info': {'count': 0, 'per_page': 0}}

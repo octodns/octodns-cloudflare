@@ -93,6 +93,13 @@ _PROXIABLE_RECORD_TYPES = {'A', 'AAAA', 'ALIAS', 'CNAME'}
 class CloudflareProvider(BaseProvider):
     SUPPORTS_GEO = False
     SUPPORTS_DYNAMIC = False
+    # Zone signing through the /zones/{id}/dnssec endpoint. Cloudflare signs
+    # with ECDSA P-256 SHA-256 (algorithm 13) only.
+    # https://developers.cloudflare.com/dns/dnssec/
+    SUPPORTS_DNSSEC = True
+    # Setting the DNSSEC status to disabled publishes delete CDS/CDNSKEY
+    # records and keeps signing, deleting DNSSEC is what stops signing.
+    SUPPORTS_DNSSEC_DS_WITHDRAWAL = True
     SUPPORTS = set(
         (
             'ALIAS',
@@ -1993,22 +2000,23 @@ class CloudflareProvider(BaseProvider):
         ]
 
     def _plan_meta(self, existing, desired, changes):
+        meta = {}
         desired_plan = self.plan_type
-        if desired_plan is None:
-            # No plan type configured leave things unmanaged
-            return
-        zone_name = desired.name
-        current_plan = self.zones.get(zone_name, {}).get(
-            'cloudflare_plan', None
-        )
-        if current_plan == desired_plan:
-            return
-        return {
-            'cloudflare_plan': {
-                'current': current_plan,
-                'desired': desired_plan,
-            }
-        }
+        # No plan type configured leaves things unmanaged
+        if desired_plan is not None:
+            current_plan = self.zones.get(desired.name, {}).get(
+                'cloudflare_plan', None
+            )
+            if current_plan != desired_plan:
+                meta['cloudflare_plan'] = {
+                    'current': current_plan,
+                    'desired': desired_plan,
+                }
+        # Versions of octoDNS without DNSSEC support don't have this hook
+        plan_dnssec_meta = getattr(self, '_plan_dnssec_meta', None)
+        if plan_dnssec_meta is not None:
+            meta.update(plan_dnssec_meta(desired) or {})
+        return meta or None
 
     def _ensure_zone(self, plan):
         zone_name = plan.desired.name
@@ -2043,6 +2051,237 @@ class CloudflareProvider(BaseProvider):
         desired_plan = meta.get('cloudflare_plan', {}).get('desired', None)
         if desired_plan:
             self._update_plan(plan.desired.name, desired_plan)
+
+    # Observed state for each of Cloudflare's DNSSEC statuses, as returned by
+    # GET /zones/{id}/dnssec. Cloudflare signs in all of them except
+    # `disabled` with a null `modified_on`, which is never enabled or deleted.
+    # This relies on the DELETE resetting `modified_on` to null, as
+    # Cloudflare's DNSSEC states page documents for a deleted zone. Were it
+    # left set, a deleted zone would look like one that's still signing and
+    # `enabled: false` would plan stop_signing again on every sync.
+    # `pending` and `active`, and `pending-disabled` and `disabled`, differ
+    # only in whether Cloudflare sees its DS at the parent. The disabled
+    # statuses publish delete CDS/CDNSKEY records, a request to the parent to
+    # withdraw the DS. `error` isn't documented, so its signing state is
+    # unknown.
+    # https://developers.cloudflare.com/dns/dnssec/dnssec-states/
+    _DNSSEC_STATES = {
+        'pending': {
+            'signing': True,
+            'ds_withdrawal_requested': False,
+            'parent_ds_seen': False,
+        },
+        'active': {
+            'signing': True,
+            'ds_withdrawal_requested': False,
+            'parent_ds_seen': True,
+        },
+        'pending-disabled': {
+            'signing': True,
+            'ds_withdrawal_requested': True,
+            'parent_ds_seen': True,
+        },
+        'disabled': {
+            'signing': True,
+            'ds_withdrawal_requested': True,
+            'parent_ds_seen': False,
+        },
+        'error': {'signing': None},
+    }
+    # ZSK lifecycle tags from GET /zones/{id}/dnssec/zsk that are in, or
+    # about to be in, the zone's DNSKEY RRset, mapped to the export's state.
+    _DNSSEC_ZSK_STATES = {
+        'active': 'active',
+        'publish': 'published',
+        'retired': 'retired',
+    }
+
+    def _dnssec_details(self, zone_name):
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request('GET', f'/zones/{zone_id}/dnssec')
+        return resp['result']
+
+    def _dnssec_state_from_details(self, zone_name, details):
+        status = details['status']
+        if status == 'disabled' and details.get('modified_on') is None:
+            # Never enabled, or deleted
+            return {'signing': False, 'provider_state': status}
+        try:
+            state = dict(self._DNSSEC_STATES[status])
+        except KeyError:
+            # Hold until Cloudflare reports a status this understands
+            self.log.warning(
+                'unexpected DNSSEC status %r for %s, no DNSSEC change planned '
+                'until it changes',
+                status,
+                zone_name,
+            )
+            return {
+                'signing': None,
+                'in_progress': True,
+                'provider_state': status,
+            }
+        state['provider_state'] = status
+        return state
+
+    def _dnssec_state(self, zone):
+        if zone.name not in self.zones:
+            # The zone will be created unsigned
+            return {'signing': False}
+        details = self._dnssec_details(zone.name)
+        self.log.debug(
+            '_dnssec_state: zone=%s, status=%s, modified_on=%s',
+            zone.name,
+            details['status'],
+            details.get('modified_on'),
+        )
+        return self._dnssec_state_from_details(zone.name, details)
+
+    def _dnssec_patch(self, zone_name, status):
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request(
+            'PATCH', f'/zones/{zone_id}/dnssec', data={'status': status}
+        )
+        # Only used for reporting, which mustn't fail the apply
+        return (resp or {}).get('result') or {}
+
+    def _dnssec_enable(self, zone):
+        details = self._dnssec_patch(zone.name, 'active')
+        self.log.info(
+            '_apply: enabled DNSSEC for %s, status=%s',
+            zone.name,
+            details.get('status'),
+        )
+        # Core's best effort DS logging, from _dnssec_keys
+        self._dnssec_log_ds(zone)
+
+    def _dnssec_withdraw_ds(self, zone):
+        zone_name = zone.name
+        # Cloudflare keeps signing and publishes delete CDS/CDNSKEY records
+        details = self._dnssec_patch(zone_name, 'disabled')
+        self.log.info(
+            '_apply: requested withdrawal of the DS for %s, Cloudflare keeps '
+            'signing, status=%s',
+            zone_name,
+            details.get('status'),
+        )
+
+    def _dnssec_stop_signing(self, zone):
+        zone_name = zone.name
+        # Cloudflare refuses the delete until the status is `disabled`, which
+        # it reports once it no longer sees its DS at the parent. Core has
+        # checked for a DS at the parent before letting this run.
+        details = self._dnssec_details(zone_name)
+        status = details['status']
+        if status != 'disabled':
+            self.log.warning(
+                '_apply: DNSSEC for %s is %s, Cloudflare only stops signing '
+                'once it no longer sees its DS at the parent, a later sync '
+                'will retry',
+                zone_name,
+                status,
+            )
+            return
+        zone_id = self.zones[zone_name]['id']
+        self._try_request('DELETE', f'/zones/{zone_id}/dnssec')
+        self.log.info('_apply: stopped signing %s', zone_name)
+
+    # Operation names from core's BaseProvider.DNSSEC_OP_*, spelled out so
+    # this module still imports against versions of octoDNS without them
+    _DNSSEC_OPERATIONS = {
+        'enable': '_dnssec_enable',
+        'withdraw_ds': '_dnssec_withdraw_ds',
+        'stop_signing': '_dnssec_stop_signing',
+    }
+
+    def _apply_dnssec(self, plan):
+        # Core's DNSSEC operations, the same view of the plan its safety
+        # checks use. Plan.dnssec_meta only exists in versions of octoDNS
+        # that plan DNSSEC operations.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if not dnssec_meta:
+            return
+        dnssec = dnssec_meta['dnssec']
+        zone = plan.desired
+        for operation in dnssec['operations']:
+            try:
+                method = self._DNSSEC_OPERATIONS[operation]
+            except KeyError:
+                raise ProviderException(
+                    f'{self.id}: unsupported DNSSEC operation {operation!r} '
+                    f'for {zone.name}'
+                )
+            getattr(self, method)(zone)
+
+    def _dnssec_keys(self, zone):
+        # Each entry is built field by field, the ZSK list carries encrypted
+        # private key material in SigningKey that must never be passed on.
+        zone_name = zone.name
+        if zone_name not in self.zones:
+            return []
+        details = self._dnssec_details(zone_name)
+        state = self._dnssec_state_from_details(zone_name, details)
+        if state['signing'] is not True:
+            return []
+
+        keys = []
+        # The KSK, the DNSKEY behind the DS Cloudflare reports. Cloudflare
+        # signs with it in every signing status, including while the DS is
+        # withdrawn, the zone-level ds_withdrawal_requested is what keeps its
+        # DS from being published then.
+        if details.get('public_key'):
+            algorithm = int(details['algorithm'])
+            ksk = {
+                'dnskey': {
+                    'flags': int(details['flags']),
+                    'protocol': 3,
+                    'algorithm': algorithm,
+                    'public_key': details['public_key'],
+                },
+                'role': 'ksk',
+                'state': 'active',
+            }
+            # Cloudflare's own DS for the KSK, which core checks against the
+            # DNSKEY, when it reports one
+            if (
+                details.get('key_tag') is not None
+                and details.get('digest_type')
+                and details.get('digest')
+            ):
+                ksk['ds'] = [
+                    {
+                        'key_tag': int(details['key_tag']),
+                        'algorithm': algorithm,
+                        'digest_type': int(details['digest_type']),
+                        'digest': details['digest'],
+                    }
+                ]
+            keys.append(ksk)
+
+        zone_id = self.zones[zone_name]['id']
+        resp = self._try_request('GET', f'/zones/{zone_id}/dnssec/zsk')
+        for zsk in resp['result']:
+            zsk_state = self._DNSSEC_ZSK_STATES.get(zsk.get('Tag'))
+            if zsk_state is None:
+                # external (imported from another signer), revoked, removed
+                continue
+            dnskey = zsk['DNSKEY']
+            if not dnskey.get('PublicKey'):
+                continue
+            keys.append(
+                {
+                    'dnskey': {
+                        'flags': dnskey['Flags'],
+                        'protocol': dnskey['Protocol'],
+                        'algorithm': dnskey['Algorithm'],
+                        'public_key': dnskey['PublicKey'],
+                    },
+                    'role': 'zsk',
+                    'state': zsk_state,
+                }
+            )
+
+        return keys
 
     def _apply(self, plan):
         desired = plan.desired
@@ -2081,6 +2320,10 @@ class CloudflareProvider(BaseProvider):
         # Region is a per-hostname property on a separate API; reconcile it for
         # the whole zone once, after the per-record changes are applied.
         self._reconcile_regions(plan)
+
+        # Signing state is zone-level and arrives through plan meta, it can be
+        # the plan's only change.
+        self._apply_dnssec(plan)
 
         # clear the cache
         self._zone_records.pop(zone_name, None)
@@ -2159,6 +2402,11 @@ class CloudflareInternalProvider(CloudflareProvider):
     # the parent test suite does via `provider.SUPPORTS.add(...)`) can't
     # leak URLFWD into this subclass.
     SUPPORTS = set(CloudflareProvider.SUPPORTS)
+
+    # Internal zones are only served by Cloudflare's internal resolvers, they
+    # have no delegation from a parent to sign for.
+    SUPPORTS_DNSSEC = False
+    SUPPORTS_DNSSEC_DS_WITHDRAWAL = False
 
     _FORBIDDEN_PARAMS = ('cdn', 'pagerules', 'plan_type', 'regional_services')
 

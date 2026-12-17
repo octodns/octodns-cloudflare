@@ -306,10 +306,36 @@ CloudflareProvider does not supports root NS record management. They can partial
 
 CloudflareProvider does not support dynamic records.
 
+#### DNSSEC
+
+CloudflareProvider can turn [DNSSEC](https://developers.cloudflare.com/dns/dnssec/) signing on and off with the zone-level `dnssec` setting in octoDNS versions that support it. Cloudflare signs with ECDSA P-256 SHA-256 (algorithm 13). Multi-signer DNSSEC isn't supported yet, and `CloudflareInternalProvider` doesn't support DNSSEC.
+
+```yaml
+zones:
+  example.com.:
+    sources:
+      - config
+    targets:
+      - cloudflare
+    dnssec:
+      enabled: true
+```
+
+- **Enabling** starts signing straight away and logs the DS record to add at the parent once Cloudflare is serving the zone's delegation. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
+- **Disabling** takes two syncs, because only the second one stops serving signatures:
+  1. The first sync sets Cloudflare's DNSSEC status to disabled. Cloudflare keeps signing and publishes delete CDS and CDNSKEY records, which asks the parent to withdraw the DS. Registrars that follow CDS, such as Cloudflare Registrar, remove it on their own. Otherwise, remove the DS at the registrar.
+  2. A later sync deletes DNSSEC at Cloudflare, which stops signing. While Cloudflare still sees its DS at the parent, reported as `pending-disabled`, octoDNS holds this step: it plans nothing for DNSSEC and logs a warning. Once Cloudflare reports `disabled`, octoDNS plans the delete, and it also checks for a DS at the parent itself before it allows the step. Wait until the old DS's TTL has expired before running it. How soon Cloudflare notices the DS is gone isn't documented. If the status changes back between plan and apply, Cloudflare would refuse the delete, so the provider logs a warning, the zone stays signed, and a later sync retries.
+- A zone that's disabled at Cloudflare but not deleted is still signed. `enabled: true` sets it back to active, and `enabled: false` continues with the second step.
+- A deleted zone is recognized by Cloudflare reporting `status: disabled` with `modified_on: null`, as its [DNSSEC states](https://developers.cloudflare.com/dns/dnssec/dnssec-states/) page documents. The same status with `modified_on` set is a zone that's still signed.
+- A DNSSEC status the provider doesn't recognize holds all DNSSEC changes for the zone, with a warning, until the status changes.
+
+`dnssec_keys(zone)` returns the zone's public keys, each with its key tag, role, and state, and a DS record for the key signing key. The keys are the key signing key and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/). A ZSK tagged `publish` is reported as `published`. A zone that doesn't exist or isn't signed has no keys. Keys imported from other signers and private key material are never included.
+
 #### Required API Token Permissions
 
 Required Permissions for API Token are Zone:Read, DNS:Read, and DNS:Edit.  
 Page Rules:Edit is also required for managing Page Rules (URLFWD) records, otherwise an authentication error will be raised.
+Managing DNSSEC uses the same DNS:Read and DNS:Edit permissions.
 
 **Important Note:** When using a CloudFlare token you should **NOT** provide an email address or you will receive an error.
 
