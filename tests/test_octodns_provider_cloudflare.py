@@ -2923,7 +2923,13 @@ class TestCloudflareProvider(TestCase):
         desired = Zone('unit.tests.', [])
         desired.add_record(self._region_record(desired, region='eu'))
         existing = Zone('unit.tests.', [])
-        plan = Mock(desired=desired, existing=existing, changes=[], meta=None)
+        plan = Mock(
+            desired=desired,
+            existing=existing,
+            changes=[],
+            meta=None,
+            dnssec_meta=None,
+        )
         provider._apply(plan)
 
         for call_obj in provider._try_request.call_args_list:
@@ -2937,7 +2943,13 @@ class TestCloudflareProvider(TestCase):
         desired.add_record(self._region_record(desired, region='eu'))
         existing = Zone('unit.tests.', [])
         existing.add_record(self._region_record(existing, region=None))
-        plan = Mock(desired=desired, existing=existing, changes=[], meta=None)
+        plan = Mock(
+            desired=desired,
+            existing=existing,
+            changes=[],
+            meta=None,
+            dnssec_meta=None,
+        )
         provider._apply(plan)
         self.assertEqual(
             [
@@ -6922,8 +6934,15 @@ def dnssec_zsk(tag, flags=256, public_key=DNSSEC_ZSK):
     }
 
 
+def dnssec_zone():
+    zone = Zone('unit.tests.', [])
+    # Set directly, versions of octoDNS without DNSSEC support don't take it
+    zone.dnssec = {'enabled': True}
+    return zone
+
+
 def dnssec_plan(zone, operations, changes=None):
-    return Plan(
+    plan = Plan(
         zone,
         zone,
         changes or [],
@@ -6936,13 +6955,17 @@ def dnssec_plan(zone, operations, changes=None):
             }
         },
     )
+    # TODO(dnssec): remove this fallback once octodns core with DNSSEC support is released
+    if not hasattr(Plan, 'dnssec_meta'):
+        plan.dnssec_meta = plan.meta
+    return plan
 
 
 SIGNED_ON = '2026-12-01T00:00:00Z'
 
 
 class TestCloudflareProviderDnssec(TestCase):
-    zone = Zone('unit.tests.', [])
+    zone = dnssec_zone()
 
     def provider(self, zones=None):
         provider = CloudflareProvider('test', 'email', 'token', retry_period=0)
@@ -7317,6 +7340,45 @@ class TestCloudflareProviderDnssec(TestCase):
                 '/zones/42/dns_records/batch', provider._request.call_args[0][1]
             )
 
+    # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
+    @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
+    def test_apply_dnssec_meta(self):
+        # DNSSEC operations in the meta of a plan whose desired zone doesn't
+        # configure DNSSEC aren't core's, Plan.dnssec_meta ignores them and
+        # so does apply
+        provider = self.provider()
+        record = Record.new(
+            self.zone, 'www', {'ttl': 300, 'type': 'A', 'value': '1.2.3.4'}
+        )
+        provider._request.return_value = {'result': {}}
+        zone = Zone('unit.tests.', [])
+        plan = dnssec_plan(zone, ['stop_signing'], changes=[Create(record)])
+        self.assertIsNone(plan.dnssec_meta)
+        provider._apply(plan)
+        provider._request.assert_called_once()
+        self.assertEqual(
+            '/zones/42/dns_records/batch', provider._request.call_args[0][1]
+        )
+
+        # a plan core built, with its DnssecOperation members, is applied
+        provider = self.provider()
+        provider._request.side_effect = [
+            # records and pagerules
+            self.empty_records(),
+            self.empty_records(),
+            {'result': dnssec_details('disabled', None)},
+            # the enable
+            {'result': dnssec_details('pending')},
+        ]
+        plan = provider.plan(dnssec_zone())
+        self.assertEqual(['enable'], plan.dnssec_meta['dnssec']['operations'])
+        provider.apply(plan)
+        self.assertEqual(
+            call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
+            provider._request.call_args,
+        )
+        provider._dnssec_log_ds.assert_called_once()
+
     def test_dnssec_keys_hook(self):
         ksk = {
             'dnskey': {
@@ -7382,23 +7444,16 @@ class TestCloudflareProviderDnssec(TestCase):
         self.assertNotIn('PRIVATE', repr(keys))
         self.assertNotIn('kek', repr(keys))
 
-        # still signing while the DS is withdrawn, the keys stay available,
-        # but the KSK is retired, its DS mustn't be published
-        ksk_retired = {**ksk, 'state': 'retired'}
-        for status, expected_ksk in (
-            ('pending', ksk),
-            ('pending-disabled', ksk_retired),
-            ('disabled', ksk_retired),
-        ):
+        # still signing with the KSK while the DS is withdrawn, the zone's
+        # ds_withdrawal_requested keeps its DS from being published
+        for status in ('pending', 'pending-disabled', 'disabled'):
             provider = self.provider()
             provider._request.side_effect = [
                 {'result': dnssec_details(status)},
                 {'result': [dnssec_zsk('active')]},
             ]
             self.assertEqual(
-                [expected_ksk, zsk('active')],
-                provider._dnssec_keys(self.zone),
-                status,
+                [ksk, zsk('active')], provider._dnssec_keys(self.zone), status
             )
 
         # no DS reported, the KSK goes without one

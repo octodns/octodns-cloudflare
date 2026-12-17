@@ -2195,11 +2195,13 @@ class CloudflareProvider(BaseProvider):
     }
 
     def _apply_dnssec(self, plan):
-        # Plan.meta only exists in octoDNS 1.11 and later
-        meta = getattr(plan, 'meta', None) or {}
-        dnssec = meta.get('dnssec')
-        if not dnssec:
+        # Core's DNSSEC operations, the same view of the plan its safety
+        # checks use. Plan.dnssec_meta only exists in versions of octoDNS
+        # that plan DNSSEC operations.
+        dnssec_meta = getattr(plan, 'dnssec_meta', None)
+        if not dnssec_meta:
             return
+        dnssec = dnssec_meta['dnssec']
         zone = plan.desired
         for operation in dnssec['operations']:
             try:
@@ -2224,9 +2226,9 @@ class CloudflareProvider(BaseProvider):
 
         keys = []
         # The KSK, the DNSKEY behind the DS Cloudflare reports. Cloudflare
-        # keeps signing with it while the DS is withdrawn, but it's on its
-        # way out then, and its DS mustn't be published, so it's retired.
-        ksk_state = 'retired' if state['ds_withdrawal_requested'] else 'active'
+        # signs with it in every signing status, including while the DS is
+        # withdrawn, the zone-level ds_withdrawal_requested is what keeps its
+        # DS from being published then.
         if details.get('public_key'):
             algorithm = int(details['algorithm'])
             ksk = {
@@ -2237,7 +2239,7 @@ class CloudflareProvider(BaseProvider):
                     'public_key': details['public_key'],
                 },
                 'role': 'ksk',
-                'state': ksk_state,
+                'state': 'active',
             }
             # Cloudflare's own DS for the KSK, which core checks against the
             # DNSKEY, when it reports one

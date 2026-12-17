@@ -329,7 +329,7 @@ zones:
 - A deleted zone is recognized by Cloudflare reporting `status: disabled` with `modified_on: null`, as its [DNSSEC states](https://developers.cloudflare.com/dns/dnssec/dnssec-states/) page documents. The same status with `modified_on` set is a zone that's still signed.
 - A DNSSEC status the provider doesn't recognize holds all DNSSEC changes for the zone, with a warning, until the status changes.
 
-`dnssec_keys(zone)` returns the zone's public keys, each with its key tag, role, and state, and a DS record for the key signing key. The keys are the key signing key and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/). A ZSK tagged `publish` is reported as `published`. While a DS withdrawal is requested, the key signing key is reported as `retired`: Cloudflare still signs with it, but its DS mustn't be published. A zone that doesn't exist or isn't signed has no keys. Keys imported from other signers and private key material are never included.
+`dnssec_keys(zone)` returns the zone's public keys, each with its key tag, role, and state, and a DS record for the key signing key. The keys are the key signing key and Cloudflare's zone signing keys from the [ZSK endpoint](https://developers.cloudflare.com/api/resources/dns/subresources/dnssec/subresources/zsk/methods/list/). A ZSK tagged `publish` is reported as `published`. A zone that doesn't exist or isn't signed has no keys. Keys imported from other signers and private key material are never included.
 
 #### Required API Token Permissions
 
