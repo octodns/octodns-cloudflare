@@ -9,4 +9,4 @@ export CLOUDFLARE_ACCOUNT_ID=
 export CLOUDFLARE_EMAIL=
 export CLOUDFLARE_TOKEN=
 
-pytest --disable-network "$@"
+pytest --disable-socket "$@"
