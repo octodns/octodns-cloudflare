@@ -2152,8 +2152,6 @@ class CloudflareProvider(BaseProvider):
             zone.name,
             details.get('status'),
         )
-        # Core's best effort DS logging, from _dnssec_keys
-        self._dnssec_log_ds(zone)
 
     def _dnssec_withdraw_ds(self, zone):
         zone_name = zone.name

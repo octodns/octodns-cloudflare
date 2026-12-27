@@ -6835,8 +6835,9 @@ class TestCloudflareProviderRecordIndex(TestCase):
 
 
 # Core's DNSSEC contract with observed state, operations and key export,
-# unreleased at the time of writing
-octodns_supports_dnssec = hasattr(CloudflareProvider, '_dnssec_log_ds')
+# unreleased at the time of writing. Plan.dnssec_meta is how providers read
+# the planned operations.
+octodns_supports_dnssec = hasattr(Plan, 'dnssec_meta')
 
 # RFC 6605 section 6.1 example KSK, key tag 55648
 DNSSEC_KSK = (
@@ -6975,8 +6976,6 @@ class TestCloudflareProviderDnssec(TestCase):
             else zones
         )
         provider._request = Mock()
-        # core's DS logging, called after enabling, see test_apply_enable_log_ds
-        provider._dnssec_log_ds = Mock()
         return provider
 
     def test_class_attributes(self):
@@ -7119,84 +7118,53 @@ class TestCloudflareProviderDnssec(TestCase):
             self.assertEqual(
                 0, provider.apply(dnssec_plan(self.zone, ['enable']))
             )
-        # a signing-only plan makes no record calls, just the PATCH
+        # a signing-only plan makes no record calls, just the PATCH, and the
+        # provider looks up no keys or DS
         provider._request.assert_called_once_with(
             'PATCH', '/zones/42/dnssec', data={'status': 'active'}
         )
         self.assertIn(
-            'enabled DNSSEC for unit.tests., status=pending', logs.output[-1]
+            'enabled DNSSEC for unit.tests., status=pending',
+            '\n'.join(logs.output),
         )
-        # then core logs the DS
-        provider._dnssec_log_ds.assert_called_once_with(self.zone)
+        # no DS record, e.g. its key tag, in the logs
+        self.assertNotIn('55648', '\n'.join(logs.output))
 
         # no usable response doesn't fail the apply
         for resp in ({}, None):
             provider = self.provider()
             provider._request.return_value = resp
             provider.apply(dnssec_plan(self.zone, ['enable']))
-            provider._dnssec_log_ds.assert_called_once_with(self.zone)
+            provider._request.assert_called_once()
 
-        # likewise for the withdrawal, which doesn't log a DS
+        # likewise for the withdrawal
         provider = self.provider()
         provider._request.return_value = {}
         provider.apply(dnssec_plan(self.zone, ['withdraw_ds']))
         provider._request.assert_called_once_with(
             'PATCH', '/zones/42/dnssec', data={'status': 'disabled'}
         )
-        provider._dnssec_log_ds.assert_not_called()
 
     # TODO(dnssec): remove this skip once octodns core with DNSSEC support is released
     @skipIf(not octodns_supports_dnssec, 'octoDNS without DNSSEC support')
-    def test_apply_enable_log_ds(self):
+    def test_apply_enable_records_pointer(self):
+        # after an enable core points at octodns-dnssec for the DS records,
+        # the provider logs none itself
         provider = self.provider()
-        # core's real DS logging
-        del provider._dnssec_log_ds
-        provider._request.side_effect = [
-            {'result': dnssec_details('pending')},
-            # _dnssec_state
-            {'result': dnssec_details('pending')},
-            # _dnssec_keys
-            {'result': dnssec_details('pending')},
-            {'result': [dnssec_zsk('active')]},
-        ]
+        provider._request.return_value = {'result': dnssec_details('pending')}
         with self.assertLogs(provider.log, 'INFO') as logs:
             provider.apply(dnssec_plan(self.zone, ['enable']))
-        self.assertEqual(
-            [
-                call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
-                call('GET', '/zones/42/dnssec'),
-                call('GET', '/zones/42/dnssec'),
-                call('GET', '/zones/42/dnssec/zsk'),
-            ],
-            provider._request.call_args_list,
+        self.assertIn(
+            'run octodns-dnssec --output-format records for the DS records',
+            logs.output[-1],
         )
-        # only the KSK's DS
-        ds_logs = [line for line in logs.output if "DS for unit.tests." in line]
-        self.assertEqual(1, len(ds_logs))
-        self.assertIn(f'55648 13 2 {DNSSEC_DIGEST.lower()}', ds_logs[0])
 
-        # an unknown status after enabling, no DS yet
+        # not after a withdrawal
         provider = self.provider()
-        del provider._dnssec_log_ds
-        provider._request.side_effect = [
-            {'result': dnssec_details('pending')},
-            {'result': dnssec_details('bogus')},
-        ]
+        provider._request.return_value = {}
         with self.assertLogs(provider.log, 'INFO') as logs:
-            provider.apply(dnssec_plan(self.zone, ['enable']))
-        self.assertIn('not ready to publish at the parent', logs.output[-1])
-
-        # keys lookup failing doesn't fail the apply
-        provider = self.provider()
-        del provider._dnssec_log_ds
-        provider._request.side_effect = [
-            {'result': dnssec_details('pending')},
-            {'result': dnssec_details('pending')},
-            {'result': {}},
-        ]
-        with self.assertLogs(provider.log, 'WARNING') as logs:
-            provider.apply(dnssec_plan(self.zone, ['enable']))
-        self.assertIn('DS records not logged', logs.output[-1])
+            provider.apply(dnssec_plan(self.zone, ['withdraw_ds']))
+        self.assertNotIn('octodns-dnssec', '\n'.join(logs.output))
 
     def test_apply_enable_new_zone(self):
         provider = self.provider(zones={})
@@ -7377,7 +7345,6 @@ class TestCloudflareProviderDnssec(TestCase):
             call('PATCH', '/zones/42/dnssec', data={'status': 'active'}),
             provider._request.call_args,
         )
-        provider._dnssec_log_ds.assert_called_once()
 
     def test_dnssec_keys_hook(self):
         ksk = {

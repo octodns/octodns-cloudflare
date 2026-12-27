@@ -321,7 +321,7 @@ zones:
       enabled: true
 ```
 
-- **Enabling** starts signing straight away and logs the DS record to add at the parent once Cloudflare is serving the zone's delegation. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
+- **Enabling** starts signing straight away. Once Cloudflare is serving the zone's delegation, get the DS record to add at the parent with `octodns-dnssec --output-format records`. Cloudflare reports the zone as `pending` until it sees that DS at the parent, and signs the zone in the meantime.
 - **Disabling** takes two syncs, because only the second one stops serving signatures:
   1. The first sync sets Cloudflare's DNSSEC status to disabled. Cloudflare keeps signing and publishes delete CDS and CDNSKEY records, which asks the parent to withdraw the DS. Registrars that follow CDS, such as Cloudflare Registrar, remove it on their own. Otherwise, remove the DS at the registrar.
   2. A later sync deletes DNSSEC at Cloudflare, which stops signing. While Cloudflare still sees its DS at the parent, reported as `pending-disabled`, octoDNS holds this step: it plans nothing for DNSSEC and logs a warning. Once Cloudflare reports `disabled`, octoDNS plans the delete, and it also checks for a DS at the parent itself before it allows the step. Wait until the old DS's TTL has expired before running it. How soon Cloudflare notices the DS is gone isn't documented. If the status changes back between plan and apply, Cloudflare would refuse the delete, so the provider logs a warning, the zone stays signed, and a later sync retries.
