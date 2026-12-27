@@ -40,13 +40,13 @@ Issues = "https://github.com/octodns/octodns-cloudflare/issues"
 test = [
     "pytest",
     "pytest-cov",
-    "pytest-network",
+    "pytest-socket>=0.8.1",
     "requests_mock",
 ]
 dev = [
     "pytest",
     "pytest-cov",
-    "pytest-network",
+    "pytest-socket>=0.8.1",
     "requests_mock",
     # we need to manually/explicitely bump major versions as they're
     # likely to result in formatting changes that should happen in their
