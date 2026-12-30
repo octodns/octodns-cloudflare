@@ -54,8 +54,9 @@ providers:
     #cdn: false
     # Manage Page Rules (URLFWD) records
     # pagerules: true
-    # Optional. Define Cloudflare plan type for the zones. Default: free,
-    # options: free, pro, business, enterprise
+    # Optional. Default: unset, zones' plans are not managed. When set, zones on
+    # a different plan will be changed to this one, including downgrades.
+    # Options: free, pro, business, enterprise
     #plan_type: free
     # Optional. Default: 4. Number of times to retry if a 429, 502, or 503
     # response is received. These responses share a single retry count.
