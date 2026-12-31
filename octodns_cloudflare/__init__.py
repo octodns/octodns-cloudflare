@@ -30,6 +30,12 @@ except ImportError:  # pragma: no cover
 # TODO: remove __VERSION__ with the next major version release
 __version__ = __VERSION__ = '2.0.1'
 
+# Record.managed_by and the record argument to supports_warn_or_except
+# both arrived after octoDNS 1.23.0. This flag and the helpers that use
+# it can be removed once octodns>1.23.0 is this provider's minimum
+# required version.
+_HAS_MANAGED_BY = hasattr(Record, 'managed_by')
+
 
 class CloudflareError(ProviderException):
 
@@ -207,6 +213,15 @@ class CloudflareProvider(BaseProvider):
             # the shared version
             self.SUPPORTS = set(self.SUPPORTS)
             self.SUPPORTS.add('URLFWD')
+
+    def _manages(self, record):
+        return record.managed_by(self.id) if _HAS_MANAGED_BY else True
+
+    def _supports_warn_or_except(self, msg, fallback, record):
+        if _HAS_MANAGED_BY:
+            self.supports_warn_or_except(msg, fallback, record=record)
+        else:
+            self.supports_warn_or_except(msg, fallback)
 
     def _try_request(self, *args, **kwargs):
         tries = self.retry_count
@@ -898,8 +913,11 @@ class CloudflareProvider(BaseProvider):
         nses = set()
         for record in desired.records:
             if record._type == 'DS':
-                dses[record.name] = record
+                # removing an unmanaged DS would make plan delete a live copy
+                if self._manages(record):
+                    dses[record.name] = record
             elif record._type == 'NS':
+                # an unmanaged NS counts, it may well be live in the zone
                 nses.add(record.name)
 
         for name, record in dses.items():
@@ -932,8 +950,8 @@ class CloudflareProvider(BaseProvider):
                     f'{record.fqdn} {record._type}: octodns.cloudflare.values '
                     f'must be a list of per-value entries'
                 )
-                self.supports_warn_or_except(
-                    msg, 'ignoring octodns.cloudflare.values'
+                self._supports_warn_or_except(
+                    msg, 'ignoring octodns.cloudflare.values', record
                 )
                 continue
             actual = {
@@ -947,8 +965,8 @@ class CloudflareProvider(BaseProvider):
                         f'octodns.cloudflare.values entry must be a mapping '
                         f'with a \'value\' key; got {entry!r}'
                     )
-                    self.supports_warn_or_except(
-                        msg, 'ignoring the malformed entry'
+                    self._supports_warn_or_except(
+                        msg, 'ignoring the malformed entry', record
                     )
                     continue
                 if self._entry_value_key(record, entry['value']) not in actual:
@@ -958,8 +976,10 @@ class CloudflareProvider(BaseProvider):
                         f'{entry["value"]!r} which is not one of the '
                         f'record\'s values'
                     )
-                    self.supports_warn_or_except(
-                        msg, 'ignoring the unmatched per-value metadata entry'
+                    self._supports_warn_or_except(
+                        msg,
+                        'ignoring the unmatched per-value metadata entry',
+                        record,
                     )
 
     def _validate_regions(self, desired):
@@ -970,16 +990,17 @@ class CloudflareProvider(BaseProvider):
         for record in desired.records:
             region = self._record_region(record)
             if record._type in _PROXIABLE_RECORD_TYPES:
-                proxiable_regions[record.name].add(region)
+                if self._manages(record):
+                    proxiable_regions[record.name].add(region)
                 if region is not None and not self._record_is_proxied(record):
                     msg = f'region is set on non-proxied record {record.fqdn}'
                     fallback = 'applying region anyway; it has no effect until the record is proxied'
-                    self.supports_warn_or_except(msg, fallback)
+                    self._supports_warn_or_except(msg, fallback, record)
             elif region is not None:
                 types = ', '.join(sorted(_PROXIABLE_RECORD_TYPES))
                 msg = f'region is set on {record._type} record {record.fqdn}; Cloudflare Regional Services only applies to {types} records'
                 fallback = 'ignoring region'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
 
         for name, regions in proxiable_regions.items():
             if len(regions) > 1:
@@ -1009,7 +1030,7 @@ class CloudflareProvider(BaseProvider):
                     f'{self.__class__.__name__}'
                 )
                 fallback = 'ignoring octodns.cloudflare.flatten_cname'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
             return
 
         for record in desired.records:
@@ -1024,7 +1045,7 @@ class CloudflareProvider(BaseProvider):
                     'octodns.cloudflare.flatten_cname must be a boolean value'
                 )
                 fallback = 'ignoring octodns.cloudflare.flatten_cname'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
                 continue
             if record._type != 'CNAME':
                 msg = (
@@ -1033,7 +1054,7 @@ class CloudflareProvider(BaseProvider):
                     'CNAME records'
                 )
                 fallback = 'ignoring octodns.cloudflare.flatten_cname'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
             elif self._record_is_proxied(record):
                 msg = (
                     f'{record.fqdn} {record._type}: '
@@ -1041,7 +1062,7 @@ class CloudflareProvider(BaseProvider):
                     'proxied records'
                 )
                 fallback = 'ignoring octodns.cloudflare.flatten_cname'
-                self.supports_warn_or_except(msg, fallback)
+                self._supports_warn_or_except(msg, fallback, record)
 
     def _contents_for_multiple(self, record):
         for value in record.values:
@@ -1626,6 +1647,17 @@ class CloudflareProvider(BaseProvider):
 
         return data['content']
 
+    def _unmanaged_region_hostnames(self, desired):
+        '''
+        Hostnames in ``desired`` with a proxiable record this target doesn't
+        manage. A live region there may belong to that record.
+        '''
+        return {
+            r.fqdn[:-1]
+            for r in desired.records
+            if r._type in _PROXIABLE_RECORD_TYPES and not self._manages(r)
+        }
+
     def _reconcile_regions(self, plan):
         '''
         Reconcile Cloudflare Regional Services (region) for the whole zone in a
@@ -1641,6 +1673,11 @@ class CloudflareProvider(BaseProvider):
         PATCH (change region_key) / DELETE (remove) set. Removals are limited to
         hostnames octoDNS manages (present in existing or desired) so
         unmanaged/orphan regional hostnames in the zone are left untouched.
+
+        Only records this target manages contribute a desired region. When a
+        hostname also has an unmanaged proxiable record, a region set on a
+        managed record is applied, but the regional hostname is never removed
+        since it may belong to the unmanaged record.
         '''
         if not self.regional_services:
             return
@@ -1654,7 +1691,10 @@ class CloudflareProvider(BaseProvider):
         # but stably, so apply doesn't flap between syncs.
         desired = {}
         for record in sorted(zone.records, key=lambda r: (r.name, r._type)):
-            if record._type not in _PROXIABLE_RECORD_TYPES:
+            if (
+                record._type not in _PROXIABLE_RECORD_TYPES
+                or not self._manages(record)
+            ):
                 continue
             region = self._record_region(record)
             if region is not None:
@@ -1669,6 +1709,8 @@ class CloudflareProvider(BaseProvider):
             for record in source.records:
                 if record._type in _PROXIABLE_RECORD_TYPES:
                     managed.add(record.fqdn[:-1])
+        # done last as existing's records don't say whether they're managed
+        managed -= self._unmanaged_region_hostnames(zone)
 
         current = self._zone_regional_hostnames.get(zone.name, {})
         base = f'/zones/{zone_id}/addressing/regional_hostnames'
@@ -2092,8 +2134,11 @@ class CloudflareProvider(BaseProvider):
 
         existing_records = {r: r for r in existing.records}
         changed_records = {c.record for c in changes}
+        unmanaged_hostnames = self._unmanaged_region_hostnames(desired)
 
         for desired_record in desired.records:
+            if not self._manages(desired_record):
+                continue
             existing_record = existing_records.get(desired_record, None)
             if not existing_record:  # Will be created
                 continue
@@ -2126,9 +2171,16 @@ class CloudflareProvider(BaseProvider):
             ):
                 extra_changes.append(Update(existing_record, desired_record))
 
-            if self.regional_services and (
-                self._record_region(existing_record)
-                != self._record_region(desired_record)
+            desired_region = self._record_region(desired_record)
+            if (
+                self.regional_services
+                and self._record_region(existing_record) != desired_region
+                # _reconcile_regions won't remove the region from a hostname
+                # shared with an unmanaged record, so there's nothing to do
+                and (
+                    desired_region is not None
+                    or desired_record.fqdn[:-1] not in unmanaged_hostnames
+                )
             ):
                 extra_changes.append(Update(existing_record, desired_record))
 
@@ -2267,7 +2319,10 @@ class CloudflareInternalProvider(CloudflareProvider):
         # zone type, not a provider limitation gated by strict_supports.
         root_ns = desired.root_ns
         if root_ns is not None:
-            self.log.warning(
+            # Removing an unmanaged one is safe, core ignores the existing root
+            # NS when desired doesn't have one
+            log = self.log.warning if self._manages(root_ns) else self.log.debug
+            log(
                 'root NS record %s not applicable to internal zone '
                 '(internal zones have no nameservers); omitting',
                 root_ns.fqdn,

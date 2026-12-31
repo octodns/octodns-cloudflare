@@ -6,6 +6,7 @@ from os.path import dirname, join
 from unittest import TestCase
 from unittest.mock import Mock
 
+from helpers import UNMANAGED, with_managed_by, without_managed_by
 from requests_mock import mock as requests_mock
 
 from octodns.provider import ProviderException
@@ -602,6 +603,60 @@ class TestCloudflareInternalProvider(TestCase):
         types = {r._type for r in processed.records}
         self.assertNotIn('NS', types)
         self.assertIn('A', types)
+
+    def _plan_root_ns(self, octodns):
+        # a live root NS and a different one in desired
+        provider = self._provider()
+        provider._zones = {
+            'corp.internal.tests.': {'id': ZONE_ID, 'name_servers': []}
+        }
+        live = {
+            'id': '1',
+            'name': 'corp.internal.tests',
+            'type': 'NS',
+            'content': 'ns1.live.com',
+            'proxied': False,
+            'ttl': 300,
+        }
+        provider._request = Mock(
+            return_value={
+                'result': [live],
+                'result_info': {'count': 1, 'per_page': 100},
+            }
+        )
+        desired = Zone('corp.internal.tests.', [])
+        desired.add_record(
+            Record.new(
+                desired,
+                '',
+                {
+                    'ttl': 3600,
+                    'type': 'NS',
+                    'value': 'ns1.example.com.',
+                    'octodns': octodns,
+                },
+            )
+        )
+        with self.assertLogs(provider.log, 'DEBUG') as logs:
+            # the live root NS isn't deleted
+            self.assertIsNone(provider.plan(desired))
+        return [
+            r.levelname
+            for r in logs.records
+            if 'not applicable to internal zone' in r.getMessage()
+        ]
+
+    @with_managed_by()
+    def test_root_ns_unmanaged(self):
+        for octodns in UNMANAGED:
+            self.assertEqual(['DEBUG'], self._plan_root_ns(octodns))
+        for octodns in ({}, {'included': ['test']}):
+            self.assertEqual(['WARNING'], self._plan_root_ns(octodns))
+
+    @without_managed_by()
+    def test_root_ns_unmanaged_old_octodns(self):
+        for octodns in UNMANAGED:
+            self.assertEqual(['WARNING'], self._plan_root_ns(octodns))
 
     def test_process_desired_zone_no_root_ns_is_pass_through(self):
         provider = self._provider()
