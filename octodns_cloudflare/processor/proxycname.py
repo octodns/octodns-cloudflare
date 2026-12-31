@@ -4,7 +4,7 @@
 
 from octodns.processor.base import BaseProcessor, ProcessorException
 
-from octodns_cloudflare import CloudflareProvider
+from octodns_cloudflare import _HAS_MANAGED_BY, CloudflareProvider
 
 
 class ProxyCNAMEException(ProcessorException):
@@ -42,6 +42,10 @@ class ProxyCNAME(BaseProcessor):
             return desired, existing
 
         for record in desired.records:
+            if _HAS_MANAGED_BY and not record.managed_by(target.id):
+                # The replacement wouldn't carry over what makes it unmanaged
+                continue
+
             # Check the record is NOT Cloudflare proxied OR is a non Cloudflare proxyable record type
             # https://developers.cloudflare.com/dns/manage-dns-records/reference/proxied-dns-records/#record-types
             # NOTE: Inclusion of ALIAS as this is generally a CNAME equivalent that can be used at the root

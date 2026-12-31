@@ -1,5 +1,7 @@
 from unittest import TestCase
 
+from helpers import UNMANAGED, with_managed_by, without_managed_by
+
 from octodns.provider.yaml import YamlProvider
 from octodns.record import Record
 from octodns.zone import Zone
@@ -141,3 +143,45 @@ class TestProxyCNAME(TestCase):
         self.assertEqual(
             zone_expected_other.records, processed_other_desired.records
         )
+
+    def _process(self, octodns):
+        # returns the source record, the result, and the resulting changes
+        zone = Zone('unit.tests.', [])
+        record = Record.new(
+            zone,
+            'www',
+            {
+                'type': 'A',
+                'ttl': 300,
+                'value': '1.2.3.4',
+                'octodns': {'cloudflare': {'proxied': True}, **octodns},
+            },
+        )
+        zone.add_record(record)
+        existing = Zone('unit.tests.', [])
+        target = YamlProvider('test', 'test', escaped_semicolons=False)
+        desired, existing = ProxyCNAME('proxy').process_source_and_target_zones(
+            zone, existing, target
+        )
+        (result,) = desired.records
+        return record, result, existing.changes(desired, target)
+
+    @with_managed_by()
+    def test_unmanaged(self):
+        for octodns in UNMANAGED:
+            record, result, changes = self._process(octodns)
+            self.assertIs(record, result)
+            self.assertEqual([], changes)
+
+        for octodns in ({}, {'included': ['test']}, {'excluded': ['other']}):
+            _, result, changes = self._process(octodns)
+            self.assertEqual('CNAME', result._type)
+            self.assertEqual('www.unit.tests.cdn.cloudflare.net.', result.value)
+            self.assertEqual([result], [c.record for c in changes])
+
+    @without_managed_by()
+    def test_unmanaged_old_octodns(self):
+        for octodns in UNMANAGED:
+            _, result, changes = self._process(octodns)
+            self.assertEqual('CNAME', result._type)
+            self.assertEqual([result], [c.record for c in changes])
