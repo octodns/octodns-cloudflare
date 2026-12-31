@@ -1647,19 +1647,30 @@ class CloudflareProvider(BaseProvider):
 
         return data['content']
 
-    def _unmanaged_region_hostnames(self, existing, desired):
+    def _unmanaged_region_hostnames(self, desired):
         '''
         Hostnames with a live proxiable record this target doesn't manage. A
         live region there may belong to that record.
+
+        This checks Cloudflare's own records because the existing zone can
+        differ from them: CDN mode rewrites proxied records to a CNAME, and
+        processors can remove records.
         '''
-        live = existing.records if existing is not None else set()
-        return {
-            r.fqdn[:-1]
-            for r in desired.records
-            if r._type in _PROXIABLE_RECORD_TYPES
-            and not self._manages(r)
-            and r in live
-        }
+        hostnames = set()
+        for record in desired.records:
+            if record._type not in _PROXIABLE_RECORD_TYPES or self._manages(
+                record
+            ):
+                continue
+            hostname = record.fqdn[:-1]
+            # Cloudflare has root ALIASes as CNAMEs
+            _type = 'CNAME' if record._type == 'ALIAS' else record._type
+            if any(
+                live.get('type') == _type
+                for live in self._zone_records_named(desired, hostname)
+            ):
+                hostnames.add(hostname)
+        return hostnames
 
     def _reconcile_regions(self, plan):
         '''
@@ -1715,7 +1726,7 @@ class CloudflareProvider(BaseProvider):
                 ):
                     managed.add(record.fqdn[:-1])
         # done last as existing's records don't say whether they're managed
-        managed -= self._unmanaged_region_hostnames(plan.existing, zone)
+        managed -= self._unmanaged_region_hostnames(zone)
 
         current = self._zone_regional_hostnames.get(zone.name, {})
         base = f'/zones/{zone_id}/addressing/regional_hostnames'
@@ -2139,8 +2150,10 @@ class CloudflareProvider(BaseProvider):
 
         existing_records = {r: r for r in existing.records}
         changed_records = {c.record for c in changes}
-        unmanaged_hostnames = self._unmanaged_region_hostnames(
-            existing, desired
+        unmanaged_hostnames = (
+            self._unmanaged_region_hostnames(desired)
+            if self.regional_services
+            else set()
         )
 
         for desired_record in desired.records:

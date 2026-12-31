@@ -14,6 +14,7 @@ from requests_mock import mock as requests_mock
 
 from octodns import __VERSION__ as octodns_version
 from octodns.idna import idna_encode
+from octodns.processor.base import BaseProcessor
 from octodns.provider import ProviderException, SupportsException
 from octodns.provider.base import Plan
 from octodns.provider.yaml import YamlProvider
@@ -7174,9 +7175,72 @@ class TestCloudflareProviderUnmanaged(TestCase):
             )
 
             # with nothing managed at the hostname, now or before, it's not
-            # ours to remove
-            provider = self._provider([], {'www': 'eu'})
-            self.assertEqual([], self._regions_after_apply(provider, aaaa))
+            # ours to remove. regions are only fetched when something proxiable
+            # is live
+            provider = self._provider(
+                [('other', 'A', '1.1.1.1', {})], {'www': 'eu'}
+            )
+            other = ('other', 'A', '1.1.1.1', None, None)
+            self.assertEqual(
+                [], self._regions_after_apply(provider, aaaa, other)
+            )
+
+    @with_managed_by()
+    def test_regions_unmanaged_cdn(self):
+        # CDN mode turns the live A into a CNAME in existing
+        for octodns in UNMANAGED:
+            provider = self._provider([self.LIVE_A], {'www': 'eu'}, cdn=True)
+            plan = provider.plan(
+                self._zone(self.TRIGGER, self._a(None, octodns))
+            )
+            self.assertIn(
+                ('www', 'CNAME'),
+                [(r.name, r._type) for r in plan.existing.records],
+            )
+            self.assertEqual(['trigger'], [c.record.name for c in plan.changes])
+            provider.apply(plan)
+            self.assertEqual([], self._region_writes(provider))
+
+    @with_managed_by()
+    def test_regions_unmanaged_filtered_from_existing(self):
+        class DropAAAA(BaseProcessor):
+            def process_target_zone(self, existing, *args, **kwargs):
+                for record in existing.records:
+                    if record._type == 'AAAA':
+                        existing.remove_record(record)
+                return existing
+
+        for octodns in UNMANAGED:
+            provider = self._provider(
+                [self.LIVE_A, self.LIVE_AAAA], {'www': 'eu'}
+            )
+            desired = self._zone(
+                self.TRIGGER, self._a(), self._aaaa(None, octodns)
+            )
+            plan = provider.plan(desired, processors=[DropAAAA('drop')])
+            self.assertEqual(['trigger'], [c.record.name for c in plan.changes])
+            provider.apply(plan)
+            self.assertEqual([], self._region_writes(provider))
+
+    @with_managed_by()
+    def test_regions_unmanaged_alias(self):
+        # a root ALIAS is a CNAME in Cloudflare
+        for octodns in UNMANAGED:
+            provider = self._provider(
+                [
+                    (
+                        '',
+                        'CNAME',
+                        'other.com',
+                        {'name': 'unit.tests', **self.PROXIED},
+                    )
+                ]
+            )
+            desired = self._zone(('', 'ALIAS', 'other.com.', None, octodns))
+            provider.zone_records(desired)
+            self.assertEqual(
+                {'unit.tests'}, provider._unmanaged_region_hostnames(desired)
+            )
 
     @with_managed_by()
     def test_regions_managed(self):
