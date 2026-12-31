@@ -7151,6 +7151,34 @@ class TestCloudflareProviderUnmanaged(TestCase):
             )
 
     @with_managed_by()
+    def test_regions_unmanaged_not_live(self):
+        delete = ('DELETE', f'{self.REGIONS}/www.unit.tests', None)
+        for octodns in UNMANAGED:
+            aaaa = self._aaaa('ca', octodns)
+
+            # the region can't belong to the AAAA, so it goes when the managed
+            # record stops setting it
+            provider = self._provider([self.LIVE_A], {'www': 'eu'})
+            plan = provider.plan(self._zone(self._a(), aaaa))
+            self.assertEqual(
+                [(Update, 'A')],
+                [(c.__class__, c.record._type) for c in plan.changes],
+            )
+            provider.apply(plan)
+            self.assertEqual([delete], self._region_writes(provider))
+
+            # or is deleted
+            provider = self._provider([self.LIVE_A], {'www': 'eu'})
+            self.assertEqual(
+                [delete], self._regions_after_apply(provider, aaaa)
+            )
+
+            # with nothing managed at the hostname, now or before, it's not
+            # ours to remove
+            provider = self._provider([], {'www': 'eu'})
+            self.assertEqual([], self._regions_after_apply(provider, aaaa))
+
+    @with_managed_by()
     def test_regions_managed(self):
         delete = ('DELETE', f'{self.REGIONS}/www.unit.tests', None)
 

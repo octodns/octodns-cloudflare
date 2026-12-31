@@ -1647,15 +1647,18 @@ class CloudflareProvider(BaseProvider):
 
         return data['content']
 
-    def _unmanaged_region_hostnames(self, desired):
+    def _unmanaged_region_hostnames(self, existing, desired):
         '''
-        Hostnames in ``desired`` with a proxiable record this target doesn't
-        manage. A live region there may belong to that record.
+        Hostnames with a live proxiable record this target doesn't manage. A
+        live region there may belong to that record.
         '''
+        live = existing.records if existing is not None else set()
         return {
             r.fqdn[:-1]
             for r in desired.records
-            if r._type in _PROXIABLE_RECORD_TYPES and not self._manages(r)
+            if r._type in _PROXIABLE_RECORD_TYPES
+            and not self._manages(r)
+            and r in live
         }
 
     def _reconcile_regions(self, plan):
@@ -1675,7 +1678,7 @@ class CloudflareProvider(BaseProvider):
         unmanaged/orphan regional hostnames in the zone are left untouched.
 
         Only records this target manages contribute a desired region. When a
-        hostname also has an unmanaged proxiable record, a region set on a
+        hostname also has a live unmanaged proxiable record, a region set on a
         managed record is applied, but the regional hostname is never removed
         since it may belong to the unmanaged record.
         '''
@@ -1707,10 +1710,12 @@ class CloudflareProvider(BaseProvider):
             if source is None:
                 continue
             for record in source.records:
-                if record._type in _PROXIABLE_RECORD_TYPES:
+                if record._type in _PROXIABLE_RECORD_TYPES and self._manages(
+                    record
+                ):
                     managed.add(record.fqdn[:-1])
         # done last as existing's records don't say whether they're managed
-        managed -= self._unmanaged_region_hostnames(zone)
+        managed -= self._unmanaged_region_hostnames(plan.existing, zone)
 
         current = self._zone_regional_hostnames.get(zone.name, {})
         base = f'/zones/{zone_id}/addressing/regional_hostnames'
@@ -2134,7 +2139,9 @@ class CloudflareProvider(BaseProvider):
 
         existing_records = {r: r for r in existing.records}
         changed_records = {c.record for c in changes}
-        unmanaged_hostnames = self._unmanaged_region_hostnames(desired)
+        unmanaged_hostnames = self._unmanaged_region_hostnames(
+            existing, desired
+        )
 
         for desired_record in desired.records:
             if not self._manages(desired_record):
@@ -2176,7 +2183,7 @@ class CloudflareProvider(BaseProvider):
                 self.regional_services
                 and self._record_region(existing_record) != desired_region
                 # _reconcile_regions won't remove the region from a hostname
-                # shared with an unmanaged record, so there's nothing to do
+                # shared with a live unmanaged record, so there's nothing to do
                 and (
                     desired_region is not None
                     or desired_record.fqdn[:-1] not in unmanaged_hostnames
